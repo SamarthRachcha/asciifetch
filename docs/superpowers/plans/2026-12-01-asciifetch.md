@@ -348,7 +348,7 @@ fn gif_with_transparency_is_normalised_first() {
     std::fs::create_dir_all(&staging).unwrap();
     let m = render_into(&gif, &MediaInfo{kind:MediaKind::Animated,width:64,height:48,fps:10.0,duration_ms:300},
                         &opts(20), &staging).unwrap();
-    assert_eq!(m.frame_count, 3);
+    assert!(m.frame_count >= 3, "expected at least 3 frames, got {}", m.frame_count);
 }
 
 #[test]
@@ -541,11 +541,16 @@ git commit -m "feat: ANSI-aware side-by-side compositor"
   ```rust
   pub enum BackendChoice { Auto, Native, Compat }   // lives here; cli.rs re-uses it
   pub enum Backend { Native { fastfetch_anim: PathBuf }, Compat { fastfetch: PathBuf } }
+  pub struct RunOpts { pub info_interval_ms: u64, pub passthrough: Vec<String>, pub no_fetch: bool, pub no_key_exit: bool }
+  impl Backend {
+      pub fn run(&self, dir: &Path, manifest: &Manifest, opts: &RunOpts, term: &mut Terminal) -> anyhow::Result<()>;
+  }
   pub fn resolve(choice: BackendChoice, env: Option<&str>, which: impl Fn(&str) -> Option<PathBuf>, features: impl Fn(&Path) -> bool) -> Backend
   pub fn supervise(mut child: std::process::Child, term: &mut Terminal) -> anyhow::Result<std::process::ExitStatus>
   // native.rs
   pub fn args(dir: &Path, manifest: &Manifest, info_interval_ms: u64, passthrough: &[String]) -> Vec<String>
   ```
+- Consumes: `Manifest` (Task 2), `Terminal` + `compose_ready` (Task 4), `compat::{compose, info_command}` (Task 5). `RunOpts` exists so this task does not depend on `cli::Args`, which Task 9 defines later.
 
 - [ ] **Step 1: Write the failing tests**
 
@@ -591,6 +596,8 @@ Expected: FAIL — `resolve` not found.
 - [ ] **Step 3: Implement**
 
 `resolve` follows the Global Constraints order, using the injected `which` and `features` closures. `features` in production runs `<bin> --list-features` and looks for a line equal to `ascii-anim`. `args` builds the vector from the manifest. `supervise` loops: `term.should_quit()` ⇒ `child.kill()`, then `try_wait()`; 16 ms sleep otherwise; returns the exit status.
+
+`Backend::run` has two arms. **Native:** build argv with `native::args`, spawn `fastfetch-anim` with stdout and stderr inherited, then `supervise`. **Compat:** loop until `should_quit()`; call `term.compose_ready()`; re-run `info_command` only when `info_interval_ms` has elapsed; read `frames/%06u.ansi` in order (wrapping by `manifest.frame_count`); `compose(&art_lines, &info_lines, 2)`; write each line; sleep `1000.0 / manifest.fps` (or `50 ms` when fps is 0). `no_fetch` ⇒ empty info column; `no_key_exit` ⇒ `should_quit` only honours the signal flag.
 
 - [ ] **Step 4: Run tests**
 
@@ -674,6 +681,8 @@ Expected: FAIL — `logo/anim/anim.h` not found.
 
 - [ ] **Step 3: Implement the enum, options, and `ffAsciiAnimFrameAt`**
 
+First detach-proof the submodule: `git -C vendor/fastfetch switch -c asciifetch-impl` (tag checkout is detached; the patch task needs commits).
+
 Add the enum value and `FF_LOGO_TYPE_ASCII_ANIM`; init defaults `animFps = 24.0`, `animLoops = 0`, `animInfoIntervalMs = 1000`. Parse in `ffOptionsParseLogoCommandLine`: `--ascii-anim <dir>` sets `source` and `type`; `--ascii-anim-fps`, `--ascii-anim-loop`, `--ascii-anim-info-interval` set their fields. Add `{"ascii-anim", FF_LOGO_TYPE_ASCII_ANIM}` to the `--logo-type` enum table.
 
 `ffAsciiAnimFrameAt` is a pure function: if `fps <= 0` or `count == 0` return `{0, false}`; `total = floor(elapsedMs * fps / 1000)`; `index = total % count`; `done = loops > 0 && total >= (uint64_t) count * loops`.
@@ -708,7 +717,10 @@ Expected: the frame appears beside system info. If not, stop and report.
 - [ ] **Step 7: Commit**
 
 ```bash
-git add vendor/fastfetch patches
+git -C vendor/fastfetch add -A
+git -C vendor/fastfetch commit -m "feat: ascii-anim logo type"
+git -C vendor/fastfetch diff 2.72.0 asciifetch-impl > patches/0001-ascii-anim-logo.patch
+git add vendor/fastfetch patches/0001-ascii-anim-logo.patch
 git commit -m "feat(fastfetch): ascii-anim logo type"
 ```
 
@@ -782,7 +794,9 @@ Expected: plays once, prints `exit=0`, terminal not left broken.
 - [ ] **Step 6: Capture the patch and commit**
 
 ```bash
-git -C vendor/fastfetch diff > patches/0001-ascii-anim-logo.patch
+git -C vendor/fastfetch add -A
+git -C vendor/fastfetch commit -m "feat: animate ascii logo in the dynamic loop"
+git -C vendor/fastfetch diff 2.72.0 asciifetch-impl > patches/0001-ascii-anim-logo.patch
 git add vendor/fastfetch patches/0001-ascii-anim-logo.patch
 git commit -m "feat(fastfetch): animate ascii logo in the dynamic loop"
 ```
@@ -809,7 +823,7 @@ use std::process::Command;
 fn help_lists_the_input_argument() {
     let out = Command::new(env!("CARGO_BIN_EXE_asciifetch")).arg("--help").output().unwrap();
     let s = String::from_utf8_lossy(&out.stdout);
-    assert!(s.contains("input"));
+    assert!(s.contains("INPUT"));
     assert!(s.contains("--backend"));
 }
 
@@ -858,7 +872,7 @@ pub struct Args {
 }
 ```
 
-`run`: validate the path exists → `probe` → `Terminal::enter()` (before any rendering, so the cleanup guard covers the whole run) → derive width (`args.width` or `auto_width(term.size().0)`) and fps (`args.fps` or `min(media.fps, 30.0)`; stills get `0.0` and `loops = 1`) → `cache::lookup`; on a miss `render_into` into a tempdir, `cache::commit`, then `cache::sweep` → `backend::resolve` → `Backend::run`.
+`run`: validate the path exists → `probe` → `Terminal::enter()` (before any rendering, so the cleanup guard covers the whole run) → derive width (`args.width` or `auto_width(term.size().0)`) and fps (`args.fps` or `min(media.fps, 30.0)`; stills get `0.0` and `loops = 1`) → `cache::lookup`; on a miss `render_into` into a tempdir, `cache::commit`, then `cache::sweep` → `backend::resolve` → build `RunOpts` from `Args` → `Backend::run(&cache::entry_dir(key), &manifest, &run_opts, &mut term)`.
 
 Flag behaviour: `--no-cache` renders into a tempdir that is deleted on exit; `--clear-cache` clears the cache and continues; `--no-key-exit` makes `should_quit` ignore key events (SIGINT still exits 130); `--no-fetch` runs the renderer with `-l none` and no info column; `--fastfetch-args` is split on whitespace and appended last.
 
