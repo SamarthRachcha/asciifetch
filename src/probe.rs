@@ -1,4 +1,4 @@
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use serde::Deserialize;
 use std::path::Path;
 use std::process::Command;
@@ -62,7 +62,15 @@ pub fn parse_ffprobe_json(json: &str) -> Result<MediaInfo> {
         .duration
         .as_deref()
         .and_then(parse_seconds)
-        .or_else(|| output.format?.duration.as_deref().and_then(parse_seconds));
+        .filter(|secs| *secs > 0.0)
+        .or_else(|| {
+            output
+                .format?
+                .duration
+                .as_deref()
+                .and_then(parse_seconds)
+                .filter(|secs| *secs > 0.0)
+        });
     let duration_ms = duration_secs.map_or(0, |s| (s * 1000.0).round() as u64);
 
     let nb_frames = stream
@@ -118,7 +126,8 @@ pub fn probe(path: &Path) -> Result<MediaInfo> {
     }
 
     let stdout = String::from_utf8_lossy(&output.stdout);
-    parse_ffprobe_json(&stdout).with_context(|| format!("probing {}", path.display()))
+    parse_ffprobe_json(&stdout)
+        .map_err(|err| anyhow!("failed to probe {}: {err:#}", path.display()))
 }
 
 /// Parse an ffprobe frame rate such as `"30/1"` or `"30000/1001"`.
@@ -182,6 +191,40 @@ mod tests {
     }
 
     #[test]
+    fn zero_stream_duration_falls_back_to_format_duration() {
+        let json = r#"{"streams":[{"codec_type":"video","width":64,"height":64,"avg_frame_rate":"10/1","duration":"0.000000"}],"format":{"duration":"2.500000"}}"#;
+        let m = parse_ffprobe_json(json).unwrap();
+        assert_eq!(m.duration_ms, 2_500);
+        assert_eq!(m.kind, MediaKind::Animated);
+    }
+
+    #[test]
+    fn unparsable_nb_frames_falls_back_to_duration_and_fps() {
+        let json = r#"{"streams":[{"codec_type":"video","width":64,"height":64,"avg_frame_rate":"10/1","duration":"1.000000","nb_frames":"N/A"}]}"#;
+        let m = parse_ffprobe_json(json).unwrap();
+        assert_eq!(m.kind, MediaKind::Animated);
+        assert_eq!(m.fps, 10.0);
+    }
+
+    #[test]
+    fn parses_frame_rates() {
+        for (input, expected) in [
+            ("30/1", 30.0),
+            ("0/0", 0.0),
+            ("25/0", 0.0),
+            ("30000/1001", 29.97),
+            ("N/A", 0.0),
+            ("", 0.0),
+        ] {
+            let actual = parse_frame_rate(input);
+            assert!(
+                (actual - expected).abs() < 1e-3,
+                "parse_frame_rate({input:?}) = {actual}, expected {expected}"
+            );
+        }
+    }
+
+    #[test]
     fn audio_only_input_is_an_error() {
         let json = r#"{"streams":[{"codec_type":"audio","sample_rate":"44100"}],"format":{"duration":"1.000000"}}"#;
         let err = parse_ffprobe_json(json).unwrap_err();
@@ -199,10 +242,7 @@ mod tests {
     #[test]
     fn probes_example_mp4_end_to_end() {
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("example.mp4");
-        if !path.exists() {
-            eprintln!("skipping: {} is absent", path.display());
-            return;
-        }
+        assert!(path.exists(), "missing test fixture: {}", path.display());
         let m = probe(&path).unwrap();
         assert_eq!(m.kind, MediaKind::Animated);
         assert_eq!((m.width, m.height), (2560, 1080));
