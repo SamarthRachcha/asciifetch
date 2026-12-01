@@ -1,3 +1,5 @@
+mod cache;
+mod manifest;
 mod probe;
 
 fn main() {
