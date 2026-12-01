@@ -289,7 +289,7 @@ pub fn sweep_at(root: &Path, max_bytes: u64) -> anyhow::Result<u64>
 - [ ] **Step 4: Run tests**
 
 Run: `cargo test cache::`
-Expected: PASS (3 unit tests; plus the end-to-end `probe` test).
+Expected: PASS (2 tests).
 
 - [ ] **Step 5: Commit**
 
@@ -456,7 +456,7 @@ Expected: FAIL — `auto_width` not found.
 - [ ] **Step 4: Run tests**
 
 Run: `cargo test term::`
-Expected: PASS (3 unit tests; plus the end-to-end `probe` test).
+Expected: PASS (2 tests).
 
 - [ ] **Step 5: Manual check of Review Focus 2**
 
@@ -617,7 +617,7 @@ Expected: FAIL — `resolve` not found.
 - [ ] **Step 4: Run tests**
 
 Run: `cargo test backend::`
-Expected: PASS (3 unit tests; plus the end-to-end `probe` test).
+Expected: PASS (2 tests).
 
 - [ ] **Step 5: Commit**
 
