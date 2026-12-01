@@ -157,10 +157,19 @@ fn parses_a_video_stream() {
 
 #[test]
 fn a_single_frame_png_is_still() {
-    let json = r#"{"streams":[{"codec_type":"video","width":800,"height":600,"avg_frame_rate":"0/0"}]}"#;
+    // Real ffprobe 9.1 output for a PNG: avg_frame_rate is 25/1, with no nb_frames and no duration.
+    let json = r#"{"streams":[{"codec_type":"video","codec_name":"png","width":800,"height":600,"avg_frame_rate":"25/1"}],"format":{"format_name":"png_pipe"}}"#;
     let m = parse_ffprobe_json(json).unwrap();
     assert_eq!(m.kind, MediaKind::Still);
     assert_eq!(m.fps, 0.0);
+}
+
+#[test]
+fn a_gif_with_duration_is_animated_even_without_nb_frames() {
+    let json = r#"{"streams":[{"codec_type":"video","codec_name":"gif","width":64,"height":48,"avg_frame_rate":"10/1","duration":"0.400000"}],"format":{"duration":"0.400000"}}"#;
+    let m = parse_ffprobe_json(json).unwrap();
+    assert_eq!(m.kind, MediaKind::Animated);
+    assert_eq!(m.fps, 10.0);
 }
 ```
 
@@ -171,12 +180,18 @@ Expected: FAIL — `parse_ffprobe_json` not found.
 
 - [ ] **Step 3: Implement `parse_ffprobe_json` and `probe`**
 
-`probe` runs `ffprobe -v error -print_format json -show_streams -show_format <path>` and passes stdout to the parser. `kind` is `Animated` when `avg_frame_rate` parses to a non-zero value. Parse `avg_frame_rate` `"n/d"`; divide, tolerating `d == 0`. Prefer stream `duration`, fall back to format `duration`.
+`probe` runs `ffprobe -v error -print_format json -show_streams -show_format <path>` and passes stdout to the parser.
+
+Classification and rate: parse `avg_frame_rate` `"n/d"`, tolerating unparsable values and `d == 0` (fps `0.0`). Compute `duration_ms` from stream `duration`, falling back to format `duration`, defaulting to `0`.
+
+`kind` is `Animated` when the video stream's integer `nb_frames` parses and is greater than `1`, **or** when `nb_frames` is absent and both `duration_ms > 0` and `fps > 0`. Otherwise `Still`. Real ffprobe reports `avg_frame_rate: "25/1"` for PNG and JPEG with no duration, so frame-rate alone cannot distinguish a still; do not use it as the sole test.
+
+Stills report `fps == 0.0` in `MediaInfo` (even though ffprobe reported a nominal rate).
 
 - [ ] **Step 4: Run tests**
 
 Run: `cargo test probe::`
-Expected: PASS (2 tests).
+Expected: PASS (3 unit tests; plus the end-to-end `probe` test).
 
 - [ ] **Step 5: Commit**
 
@@ -274,7 +289,7 @@ pub fn sweep_at(root: &Path, max_bytes: u64) -> anyhow::Result<u64>
 - [ ] **Step 4: Run tests**
 
 Run: `cargo test cache::`
-Expected: PASS (2 tests).
+Expected: PASS (3 unit tests; plus the end-to-end `probe` test).
 
 - [ ] **Step 5: Commit**
 
@@ -441,7 +456,7 @@ Expected: FAIL — `auto_width` not found.
 - [ ] **Step 4: Run tests**
 
 Run: `cargo test term::`
-Expected: PASS (2 tests).
+Expected: PASS (3 unit tests; plus the end-to-end `probe` test).
 
 - [ ] **Step 5: Manual check of Review Focus 2**
 
@@ -602,7 +617,7 @@ Expected: FAIL — `resolve` not found.
 - [ ] **Step 4: Run tests**
 
 Run: `cargo test backend::`
-Expected: PASS (2 tests).
+Expected: PASS (3 unit tests; plus the end-to-end `probe` test).
 
 - [ ] **Step 5: Commit**
 
