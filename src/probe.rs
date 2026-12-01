@@ -34,6 +34,7 @@ struct Stream {
     height: u32,
     avg_frame_rate: Option<String>,
     duration: Option<String>,
+    nb_frames: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -56,29 +57,35 @@ pub fn parse_ffprobe_json(json: &str) -> Result<MediaInfo> {
         .as_deref()
         .map(parse_frame_rate)
         .unwrap_or(0.0);
-    let kind = if fps > 0.0 {
-        MediaKind::Animated
-    } else {
-        MediaKind::Still
-    };
-    let fps = if kind == MediaKind::Animated {
-        fps
-    } else {
-        0.0
-    };
 
     let duration_secs = stream
         .duration
         .as_deref()
         .and_then(parse_seconds)
         .or_else(|| output.format?.duration.as_deref().and_then(parse_seconds));
+    let duration_ms = duration_secs.map_or(0, |s| (s * 1000.0).round() as u64);
+
+    let nb_frames = stream
+        .nb_frames
+        .as_deref()
+        .and_then(|s| s.trim().parse::<u64>().ok());
+    let animated = match nb_frames {
+        Some(frames) => frames > 1,
+        None => duration_ms > 0 && fps > 0.0,
+    };
+    let kind = if animated {
+        MediaKind::Animated
+    } else {
+        MediaKind::Still
+    };
+    let fps = if animated { fps } else { 0.0 };
 
     Ok(MediaInfo {
         kind,
         width: stream.width,
         height: stream.height,
         fps,
-        duration_ms: duration_secs.map_or(0, |s| (s * 1000.0).round() as u64),
+        duration_ms,
     })
 }
 
@@ -150,11 +157,21 @@ mod tests {
     }
 
     #[test]
-    fn a_single_frame_png_is_still() {
-        let json = r#"{"streams":[{"codec_type":"video","width":800,"height":600,"avg_frame_rate":"0/0"}]}"#;
+    fn a_png_is_still_despite_nominal_frame_rate() {
+        let json = r#"{"streams":[{"codec_name":"png","codec_type":"video","width":320,"height":240,"avg_frame_rate":"25/1"}],"format":{"format_name":"png_pipe"}}"#;
         let m = parse_ffprobe_json(json).unwrap();
         assert_eq!(m.kind, MediaKind::Still);
         assert_eq!(m.fps, 0.0);
+        assert_eq!(m.duration_ms, 0);
+    }
+
+    #[test]
+    fn a_gif_without_nb_frames_is_animated() {
+        let json = r#"{"streams":[{"codec_type":"video","width":64,"height":64,"avg_frame_rate":"10/1","duration":"0.400000"}],"format":{"duration":"0.400000"}}"#;
+        let m = parse_ffprobe_json(json).unwrap();
+        assert_eq!(m.kind, MediaKind::Animated);
+        assert_eq!(m.fps, 10.0);
+        assert_eq!(m.duration_ms, 400);
     }
 
     #[test]
