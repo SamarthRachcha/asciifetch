@@ -1,0 +1,3 @@
+[submodule "vendor/fastfetch"]
+	path = vendor/fastfetch
+	url = https://github.com/fastfetch-cli/fastfetch.git
