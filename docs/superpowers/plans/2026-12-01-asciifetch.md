@@ -1,0 +1,939 @@
+# asciifetch Implementation Plan
+
+> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
+
+**Goal:** `asciifetch <video|gif|image>` renders the media as ANSI art beside fastfetch's system info, animated in the terminal, backed by a small fork of fastfetch.
+
+**Architecture:** A resident Rust supervisor owns the CLI, media probing, ffmpeg extraction, `ascii-image-converter` rendering, the cache, raw mode, keys, and signals. It either spawns the forked `fastfetch-anim` (native backend) or composites beside stock `fastfetch -l none` (compat backend). The fastfetch patch only selects and prints the next pre-rendered frame.
+
+**Tech Stack:** Rust (stable), clap, crossterm, rayon, blake3, serde_json, signal-hook; C (CMake) for the fastfetch patch; ffmpeg, ascii-image-converter 1.13.1, fastfetch 2.72.0.
+
+**Spec:** `docs/superpowers/specs/2026-12-01-asciifetch-design.md`
+
+## Global Constraints
+
+- Linux only in v1. Character-cell ANSI only (no sixel/kitty/iTerm protocols).
+- Single Rust binary; no Python, no runtime interpreter.
+- `ascii-image-converter` v1.13.1 is the only ASCII renderer; never reimplement conversion.
+- Frames must be files on disk — the converter rejects piped input.
+- ffmpeg resamples to the target fps at extraction; manifest is the single source of truth.
+- fastfetch is vendored as a submodule, pinned to tag `2.72.0`; patch kept as `patches/0001-ascii-anim-logo.patch`.
+- Patched binary is named `fastfetch-anim` and must never shadow `fastfetch`.
+- Renderer resolution order: `$ASCIIFETCH_FASTFETCH` → `fastfetch-anim` → `fastfetch` with `ascii-anim` in `--list-features` → Rust compat.
+- Auto width: `clamp(round_to_5(cols - 40), 20, 100)`; depends on terminal only.
+- Cache root: `$XDG_CACHE_HOME/asciifetch`, else `~/.cache/asciifetch`; LRU cap 2 GB default.
+- Exit codes: `0` normal / loops done / keypress, `130` SIGINT, `1` any failure.
+- All child processes are spawned with `std::process::Command` directly — no shell string interpolation.
+- Never leave the terminal in raw mode or with a hidden cursor on any exit path.
+
+## Review Focus
+
+Inputs/conditions the spec implies but does not spell out. Each has a test added to its owning task.
+
+1. **GIF with transparency or subimages** — the converter errors on these; ffmpeg must normalise first. (Task 3)
+2. **Keypress or Ctrl-C during the first render**, before any frame is shown — terminal must be restored and exit code correct. (Task 4)
+3. **Paths containing spaces or UTF-8** — must reach children as one argv entry. (Task 3)
+4. **Terminal without truecolor** (`NO_COLOR`, `TERM=dumb`) — output must stay readable, not raw SGR soup. (Task 5)
+5. **Corrupt or unsupported input** — one-line error, exit 1, terminal never left raw. (Task 9)
+
+---
+
+## File Structure
+
+```
+Cargo.toml                 crate metadata, deps, release profile
+.gitignore
+README.md
+patches/0001-ascii-anim-logo.patch
+vendor/fastfetch/          git submodule, tag 2.72.0
+packaging/PKGBUILD
+src/main.rs                wiring, exit codes
+src/cli.rs                 clap types, auto_width
+src/probe.rs               ffprobe JSON → MediaInfo
+src/render.rs              ffmpeg + ascii-image-converter orchestration
+src/cache.rs               key, manifest, commit, LRU sweep
+src/manifest.rs            serde Manifest
+src/ansi.rs                visible width, padding, SGR strip
+src/term.rs                raw mode, key polling, signal flag, restore
+src/backend/mod.rs         selection + child supervision
+src/backend/native.rs      fastfetch-anim argv + spawn
+src/backend/compat.rs      side-by-side compositor
+tests/cli.rs               integration tests for the binary
+```
+
+---
+
+### Task 0: Scaffold the repo and prove the layout
+
+**Files:**
+- Create: `Cargo.toml`, `.gitignore`, `README.md`, `src/main.rs`
+- Create: `vendor/fastfetch` (submodule)
+
+**Interfaces:**
+- Produces: a building crate named `asciifetch`, and a verified visual spike.
+
+- [ ] **Step 1: Initialise git and the crate**
+
+```bash
+cd /home/sam/sam/asciifetch
+git init
+cargo init --name asciifetch --vcs none .
+```
+
+- [ ] **Step 2: Add dependencies**
+
+```bash
+cargo add clap --features derive
+cargo add crossterm rayon blake3 serde --features serde/derive
+cargo add serde_json anyhow thiserror dirs tempfile signal-hook
+cargo add --dev tempfile filetime
+```
+
+`tempfile` appears in both lists so integration tests (`tests/`) can use it; Cargo resolves it once.
+
+- [ ] **Step 3: Add the vendored fork, pinned**
+
+```bash
+git submodule add https://github.com/fastfetch-cli/fastfetch.git vendor/fastfetch
+git -C vendor/fastfetch checkout 2.72.0
+```
+
+- [ ] **Step 4: Verify the layout by hand (spike)**
+
+```bash
+ffmpeg -v error -i example.mp4 -vframes 1 -vf scale=400:-1 /tmp/spike.png -y
+ascii-image-converter -W 40 -C /tmp/spike.png > /tmp/spike.txt
+fastfetch --file-raw /tmp/spike.txt
+```
+
+Expected: colour ANSI art of the video's first frame at the left, system info on the right, aligned. If it is not aligned, stop and report before continuing.
+
+- [ ] **Step 5: Write `.gitignore`**
+
+```
+/target
+/build
+*.tmp
+```
+
+- [ ] **Step 6: Commit**
+
+```bash
+git add -A
+git commit -m "chore: scaffold asciifetch crate and vendor fastfetch"
+```
+
+---
+
+### Task 1: Media probing
+
+**Files:**
+- Create: `src/probe.rs`
+- Modify: `src/main.rs`
+- Test: inline `#[cfg(test)]` in `src/probe.rs`
+
+**Interfaces:**
+- Produces:
+  ```rust
+  pub enum MediaKind { Still, Animated }   // derive Debug, PartialEq, Eq, Clone, Copy
+  pub struct MediaInfo { pub kind: MediaKind, pub width: u32, pub height: u32, pub fps: f32, pub duration_ms: u64 }   // derive Debug, PartialEq
+  pub fn parse_ffprobe_json(json: &str) -> anyhow::Result<MediaInfo>
+  pub fn probe(path: &std::path::Path) -> anyhow::Result<MediaInfo>
+  ```
+- `fps` is `0.0` for stills. `parse_ffprobe_json` is pure so it needs no ffprobe.
+
+- [ ] **Step 1: Write the failing test**
+
+```rust
+#[test]
+fn parses_a_video_stream() {
+    let json = r#"{"streams":[{"codec_type":"video","width":2560,"height":1080,"avg_frame_rate":"30/1","duration":"10.400000"}],"format":{"duration":"10.400000"}}"#;
+    let m = parse_ffprobe_json(json).unwrap();
+    assert_eq!(m.kind, MediaKind::Animated);
+    assert_eq!((m.width, m.height), (2560, 1080));
+    assert_eq!(m.fps, 30.0);
+    assert_eq!(m.duration_ms, 10_400);
+}
+
+#[test]
+fn a_single_frame_png_is_still() {
+    let json = r#"{"streams":[{"codec_type":"video","width":800,"height":600,"avg_frame_rate":"0/0"}]}"#;
+    let m = parse_ffprobe_json(json).unwrap();
+    assert_eq!(m.kind, MediaKind::Still);
+    assert_eq!(m.fps, 0.0);
+}
+```
+
+- [ ] **Step 2: Run it and watch it fail**
+
+Run: `cargo test probe:: -- --nocapture`
+Expected: FAIL — `parse_ffprobe_json` not found.
+
+- [ ] **Step 3: Implement `parse_ffprobe_json` and `probe`**
+
+`probe` runs `ffprobe -v error -print_format json -show_streams -show_format <path>` and passes stdout to the parser. `kind` is `Animated` when `avg_frame_rate` parses to a non-zero value. Parse `avg_frame_rate` `"n/d"`; divide, tolerating `d == 0`. Prefer stream `duration`, fall back to format `duration`.
+
+- [ ] **Step 4: Run tests**
+
+Run: `cargo test probe::`
+Expected: PASS (2 tests).
+
+- [ ] **Step 5: Commit**
+
+```bash
+git add src/probe.rs src/main.rs
+git commit -m "feat: probe media with ffprobe"
+```
+
+---
+
+### Task 2: Cache key, manifest, and LRU sweep
+
+**Files:**
+- Create: `src/manifest.rs`, `src/cache.rs`
+- Modify: `src/main.rs`
+- Test: inline `#[cfg(test)]` in `src/cache.rs`
+
+**Interfaces:**
+- Produces:
+  ```rust
+  // manifest.rs
+  #[derive(serde::Serialize, serde::Deserialize)]
+  pub struct Manifest {
+      pub schema: u32, pub frame_count: u32, pub fps: f32,
+      pub cols: u16, pub rows: u16,
+      pub source: String, pub converter: String, pub ffmpeg: String,
+      pub last_used_unix: u64,
+  }
+  // cache.rs
+  pub fn root() -> std::path::PathBuf
+  pub fn key(path: &std::path::Path, opts: &str) -> anyhow::Result<String>
+  pub fn entry_dir(key: &str) -> std::path::PathBuf
+  pub fn lookup(key: &str) -> anyhow::Result<Option<Manifest>>
+  pub fn commit(key: &str, staging: &std::path::Path, manifest: &Manifest) -> anyhow::Result<()>
+  pub fn touch(key: &str) -> anyhow::Result<()>
+  pub fn sweep(max_bytes: u64) -> anyhow::Result<u64>
+  pub fn clear() -> anyhow::Result<()>
+  ```
+
+- [ ] **Step 1: Write the failing tests**
+
+```rust
+#[test]
+fn key_is_stable_and_changes_with_options() {
+    let dir = tempfile::tempdir().unwrap();
+    let f = dir.path().join("a.mp4");
+    std::fs::write(&f, b"x").unwrap();
+    let a = key(&f, "w=40").unwrap();
+    let b = key(&f, "w=40").unwrap();
+    let c = key(&f, "w=60").unwrap();
+    assert_eq!(a, b);
+    assert_ne!(a, c);
+}
+
+#[test]
+fn sweep_removes_least_recently_used() {
+    let dir = tempfile::tempdir().unwrap();
+    for (name, size) in [("old", 4096u64), ("new", 4096u64)] {
+        let p = entry_dir_at(dir.path(), name);
+        std::fs::create_dir_all(p.join("frames")).unwrap();
+        std::fs::write(p.join("frames/000001.ansi"), vec![b'x'; size as usize]).unwrap();
+        std::fs::write(p.join("manifest.json"), b"{}").unwrap();
+    }
+    // make `old` older
+    let old = entry_dir_at(dir.path(), "old").join("manifest.json");
+    let t = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+    filetime::set_file_mtime(&old, filetime::FileTime::from_system_time(t)).unwrap();
+
+    let removed = sweep_at(dir.path(), 7000).unwrap();
+    assert_eq!(removed, 1);
+    assert!(!entry_dir_at(dir.path(), "old").exists());
+    assert!(entry_dir_at(dir.path(), "new").exists());
+}
+```
+
+`root()` is read from the environment, so tests use the `_at(&Path, ...)` variants and never mutate process env.
+
+- [ ] **Step 2: Run and watch them fail**
+
+Run: `cargo test cache:: -- --nocapture`
+Expected: FAIL — `key` not found.
+
+- [ ] **Step 3: Implement**
+
+```rust
+pub fn root() -> PathBuf
+pub fn entry_dir(key: &str) -> PathBuf            // = root().join(key)
+pub fn entry_dir_at(root: &Path, key: &str) -> PathBuf
+pub fn sweep(max_bytes: u64) -> anyhow::Result<u64>      // = sweep_at(&root(), max_bytes)
+pub fn sweep_at(root: &Path, max_bytes: u64) -> anyhow::Result<u64>
+```
+
+`key` = `blake3::hash` over `path.to_string_lossy()`, file length, mtime nanos, and `opts`, returned as hex. `lookup` reads `manifest.json` (parse errors ⇒ `None`, and delete the entry). `commit` renames `staging` to `entry_dir(key)` (remove an existing target first). `touch` rewrites `last_used_unix` in the manifest. `sweep_at` sums file sizes per entry, sorts by `manifest.json` mtime ascending, deletes until under `max_bytes`, returns bytes freed.
+
+- [ ] **Step 4: Run tests**
+
+Run: `cargo test cache::`
+Expected: PASS (2 tests).
+
+- [ ] **Step 5: Commit**
+
+```bash
+git add src/cache.rs src/manifest.rs Cargo.toml
+git commit -m "feat: content-addressed render cache with LRU sweep"
+```
+
+---
+
+### Task 3: Render pipeline
+
+**Files:**
+- Create: `src/render.rs`
+- Modify: `src/main.rs`
+- Test: inline `#[cfg(test)]` in `src/render.rs`
+
+**Interfaces:**
+- Consumes: `MediaInfo` (Task 1), `Manifest` (Task 2).
+- Produces:
+  ```rust
+  pub struct RenderOptions {
+      pub cols: u16, pub rows: Option<u16>, pub fps: f32,
+      pub color: bool, pub grayscale: bool, pub braille: bool,
+      pub map: Option<String>,
+  }
+  impl RenderOptions { pub fn fingerprint(&self) -> String }
+  pub fn ffmpeg_args(input: &std::path::Path, out_pattern: &std::path::Path, media: &MediaInfo, opts: &RenderOptions) -> Vec<String>
+  pub fn converter_args(frame: &std::path::Path, opts: &RenderOptions) -> Vec<String>
+  pub fn render_into(input: &std::path::Path, media: &MediaInfo, opts: &RenderOptions, staging: &std::path::Path) -> anyhow::Result<Manifest>
+  ```
+
+- [ ] **Step 1: Write the failing tests**
+
+```rust
+#[test]
+fn ffmpeg_resamples_and_scales() {
+    let a = ffmpeg_args(Path::new("/v.mp4"), Path::new("/o/%06d.png"), &animated_info(30.0), &opts(40));
+    let s = a.join(" ");
+    assert!(s.contains("-vf fps=30,scale=40:-1"));
+    assert!(a.iter().any(|x| x == "-i"));
+}
+
+#[test]
+fn converter_flags_follow_options() {
+    let mut o = opts(40);
+    o.color = true;
+    let c = converter_args(Path::new("/f.png"), &o).join(" ");
+    assert!(c.contains("-W 40") && c.contains("-C"));
+    o.color = false;
+    o.grayscale = true;
+    assert!(converter_args(Path::new("/f.png"), &o).join(" ").contains("-g"));
+    o.grayscale = false;
+    o.map = Some(" .:-=#@".into());
+    assert!(converter_args(Path::new("/f.png"), &o).join(" ").contains("-m"));
+    o.braille = true;
+    assert!(converter_args(Path::new("/f.png"), &o).join(" ").contains("-b"));
+}
+
+#[test]
+fn gif_with_transparency_is_normalised_first() {
+    // Review Focus 1: the converter rejects subimage/transparency GIFs, so we must go through ffmpeg.
+    let dir = tempfile::tempdir().unwrap();
+    let gif = dir.path().join("t.gif");
+    let status = std::process::Command::new("ffmpeg")
+        .args(["-v","error","-f","lavfi","-i","testsrc=size=64x48:rate=10:duration=0.3",
+               "-vf","format=rgba,geq=r='r(X,Y)':a='if(gt(X,32),0,255)'","-y"])
+        .arg(&gif).status().unwrap();
+    assert!(status.success());
+    let staging = dir.path().join("out");
+    std::fs::create_dir_all(&staging).unwrap();
+    let m = render_into(&gif, &MediaInfo{kind:MediaKind::Animated,width:64,height:48,fps:10.0,duration_ms:300},
+                        &opts(20), &staging).unwrap();
+    assert_eq!(m.frame_count, 3);
+}
+
+#[test]
+fn paths_with_spaces_are_single_arguments() {
+    // Review Focus 3
+    let p = Path::new("/tmp/my video file.mp4");
+    let a = ffmpeg_args(p, Path::new("/o/%06d.png"), &animated_info(30.0), &opts(40));
+    assert!(a.contains(&"/tmp/my video file.mp4".to_string()));
+}
+```
+
+- [ ] **Step 2: Run and watch them fail**
+
+Run: `cargo test render:: -- --nocapture`
+Expected: FAIL — `ffmpeg_args` not found.
+
+Test helpers (in the test module): `opts(cols)` returns a `RenderOptions` with `color = true`, `fps = 30.0`, everything else false/`None`; `animated_info(fps)` returns `MediaInfo { kind: MediaKind::Animated, width: 64, height: 48, fps, duration_ms: 300 }`.
+
+- [ ] **Step 3: Implement**
+
+`ffmpeg_args` returns, in order: `-v error -i <input> -vf fps=<fps>,scale=<cols>:-1 <out_pattern>`; for stills the filter is `scale=<cols>:-1`. `converter_args` returns `-W <cols>`, then exactly one of `-C` / `-g` / `-m <map>` / `-b`, then `--font-color`-free defaults, then the frame path. If `rows` is set, use `-d <cols>,<rows>` instead of `-W`.
+
+`render_into`: create `staging/frames`, run ffmpeg, list `*.png` sorted, convert them with a `rayon` `par_iter` writing `frames/%06d.ansi`, delete the PNGs, write `manifest.json` with tool versions from `ascii-image-converter --version` and `ffmpeg -version`. `frame_count` is the number of `.ansi` files.
+
+- [ ] **Step 4: Run tests**
+
+Run: `cargo test render::`
+Expected: PASS (4 tests).
+
+- [ ] **Step 5: Commit**
+
+```bash
+git add src/render.rs
+git commit -m "feat: render media frames to cached ANSI"
+```
+
+---
+
+### Task 4: Terminal supervisor
+
+**Files:**
+- Create: `src/term.rs`
+- Modify: `src/main.rs`
+- Test: inline `#[cfg(test)]` in `src/term.rs`
+
+**Interfaces:**
+- Produces:
+  ```rust
+  pub struct Terminal { /* ... */ }
+  impl Terminal {
+      pub fn enter() -> anyhow::Result<Terminal>;   // raw mode, hide cursor, SIGINT flag
+      pub fn size(&self) -> (u16, u16);
+      pub fn should_quit(&mut self) -> anyhow::Result<bool>;
+      pub fn interrupted(&self) -> bool;
+      pub fn compose_ready(&mut self) -> anyhow::Result<()>; // move to home, clear to end
+  }
+  impl Drop for Terminal { /* restore */ }
+  pub fn auto_width(cols: u16) -> u16
+  ```
+
+- [ ] **Step 1: Write the failing tests**
+
+```rust
+#[test]
+fn auto_width_is_deterministic_and_clamped() {
+    assert_eq!(auto_width(200), 100);  // 160 rounded -> 100 cap
+    assert_eq!(auto_width(80), 40);
+    assert_eq!(auto_width(50), 20);    // 10 -> floor
+}
+
+#[test]
+fn should_quit_reads_the_injected_source() {
+    let mut t = Terminal::with_source(Box::new(FakeKeys::new(vec![None, Some(Key::Char('q'))])));
+    assert!(!t.should_quit().unwrap());
+    assert!(t.should_quit().unwrap());
+}
+```
+
+`Terminal::with_source` is `#[cfg(test)]`-only and takes `Box<dyn KeySource>`; production `enter()` uses the crossterm source. `round_to_5` is `(n + 2) / 5 * 5`. Test-only helpers: `FakeKeys` implements `KeySource` and yields its `Vec<Option<Key>>` in order; `Key` is the crate's minimal event enum (`Char(char)`, `Esc`, `CtrlC`).
+
+- [ ] **Step 2: Run and watch they fail**
+
+Run: `cargo test term:: -- --nocapture`
+Expected: FAIL — `auto_width` not found.
+
+- [ ] **Step 3: Implement**
+
+`enter()` runs `crossterm::terminal::enable_raw_mode()`, `Hide`, and installs a `signal_hook::flag::register(SIGINT, Arc<AtomicBool>)` (also SIGTERM). `should_quit` polls crossterm events with a 0 ms timeout and ORs the flag. `Drop` shows the cursor, disables raw mode, and runs `\e[J`. `interrupted()` returns the flag.
+
+- [ ] **Step 4: Run tests**
+
+Run: `cargo test term::`
+Expected: PASS (2 tests).
+
+- [ ] **Step 5: Manual check of Review Focus 2**
+
+During a long render (before playback), press a key and Ctrl-C separately. Expected: the prompt returns with a visible cursor and no raw-mode echo loss. Fix by ensuring the guard is created before any rendering starts.
+
+- [ ] **Step 6: Commit**
+
+```bash
+git add src/term.rs
+git commit -m "feat: terminal supervisor with raw mode and key handling"
+```
+
+---
+
+### Task 5: ANSI utilities and the compat compositor
+
+**Files:**
+- Create: `src/ansi.rs`, `src/backend/compat.rs`, `src/backend/mod.rs`
+- Modify: `src/main.rs`, `Cargo.toml`
+- Test: inline `#[cfg(test)]` in `src/ansi.rs` and `src/backend/compat.rs`
+
+**Interfaces:**
+- Produces:
+  ```rust
+  // ansi.rs
+  pub fn visible_width(s: &str) -> usize
+  pub fn pad_right(s: &str, width: usize) -> String
+  // backend/compat.rs
+  pub fn compose(art: &[String], info: &[String], gap: usize) -> Vec<String>
+  pub fn info_command(fastfetch: &std::path::Path) -> std::process::Command
+  ```
+
+- [ ] **Step 1: Write the failing tests**
+
+```rust
+#[test]
+fn sgr_escapes_and_wide_chars_do_not_count() {
+    assert_eq!(visible_width("\x1b[38;2;1;2;3mab\x1b[0m"), 2);
+    assert_eq!(visible_width("a漢b"), 3); // 漢 counts as 2 cells
+}
+
+#[test]
+fn padding_measures_visible_width() {
+    let s = pad_right("\x1b[31mx\x1b[0m", 3);
+    assert_eq!(visible_width(&s), 3);
+}
+
+#[test]
+fn compose_pads_the_shorter_side() {
+    let art = vec!["AA".into(), "BB".into()];
+    let info = vec!["i1".into(), "i2".into(), "i3".into()];
+    let out = compose(&art, &info, 2);
+    assert_eq!(out.len(), 3);
+    assert!(out[2].starts_with("    "));
+    assert!(out[0].ends_with("i1"));
+}
+
+#[test]
+fn no_color_terminal_still_composes() {
+    // Review Focus 4
+    assert_eq!(visible_width("\x1b[0mplain"), 5);
+}
+```
+
+- [ ] **Step 2: Run and watch them fail**
+
+Run: `cargo test ansi:: compat:: -- --nocapture`
+Expected: FAIL — `visible_width` not found.
+
+- [ ] **Step 3: Implement**
+
+`visible_width` skips CSI sequences (`ESC [ ... final byte 0x40..=0x7e`) and counts East-Asian wide/emoji as 2 using `unicode-width` (`cargo add unicode-width`). `pad_right` appends spaces until the visible width matches. `compose` clamps both columns to the shorter length, padding with blanks, and inserts `gap` spaces between art and info. `info_command` is `fastfetch -l none --pipe false` if `NO_COLOR` is set, else `fastfetch -l none`; capture stdout.
+
+- [ ] **Step 4: Run tests**
+
+Run: `cargo test ansi:: compat::`
+Expected: PASS (4 tests).
+
+- [ ] **Step 5: Commit**
+
+```bash
+git add src/ansi.rs src/backend Cargo.toml
+git commit -m "feat: ANSI-aware side-by-side compositor"
+```
+
+---
+
+### Task 6: Backend selection and the native renderer
+
+**Files:**
+- Create: `src/backend/native.rs`
+- Modify: `src/backend/mod.rs`, `src/main.rs`
+- Test: inline `#[cfg(test)]` in `src/backend/mod.rs`
+
+**Interfaces:**
+- Produces:
+  ```rust
+  pub enum BackendChoice { Auto, Native, Compat }   // lives here; cli.rs re-uses it
+  pub enum Backend { Native { fastfetch_anim: PathBuf }, Compat { fastfetch: PathBuf } }
+  pub fn resolve(choice: BackendChoice, env: Option<&str>, which: impl Fn(&str) -> Option<PathBuf>, features: impl Fn(&Path) -> bool) -> Backend
+  pub fn supervise(mut child: std::process::Child, term: &mut Terminal) -> anyhow::Result<std::process::ExitStatus>
+  // native.rs
+  pub fn args(dir: &Path, manifest: &Manifest, info_interval_ms: u64, passthrough: &[String]) -> Vec<String>
+  ```
+
+- [ ] **Step 1: Write the failing tests**
+
+```rust
+#[test]
+fn resolution_prefers_env_then_anim_then_feature_probe() {
+    let want = std::path::PathBuf::from("/env/ff");
+    let b = resolve(BackendChoice::Auto, Some("/env/ff"), |_| None, |_| false);
+    assert!(matches!(b, Backend::Native{fastfetch_anim} if fastfetch_anim == want));
+
+    let b = resolve(BackendChoice::Auto, None, |n| (n == "fastfetch-anim").then(|| "/usr/bin/fastfetch-anim".into()), |_| false);
+    assert!(matches!(b, Backend::Native{..}));
+
+    let b = resolve(BackendChoice::Auto, None, |n| (n == "fastfetch").then(|| "/usr/bin/fastfetch".into()), |_| true);
+    assert!(matches!(b, Backend::Native{..}));
+
+    let b = resolve(BackendChoice::Auto, None, |n| (n == "fastfetch").then(|| "/usr/bin/fastfetch".into()), |_| false);
+    assert!(matches!(b, Backend::Compat{..}));
+
+    let b = resolve(BackendChoice::Compat, Some("/env/ff"), |_| None, |_| true);
+    assert!(matches!(b, Backend::Compat{..}));
+}
+
+#[test]
+fn native_args_pass_the_effective_rate() {
+    let m = Manifest { schema: 1, frame_count: 30, fps: 20.0, cols: 40, rows: 20,
+        source: "x".into(), converter: "1.13.1".into(), ffmpeg: "8".into(), last_used_unix: 0 };
+    let a = args(Path::new("/cache/k"), &m, 1000, &["--pipe".into(), "false".into()]);
+    let s = a.join(" ");
+    assert!(s.contains("--ascii-anim /cache/k"));
+    assert!(s.contains("--ascii-anim-fps 20"));
+    assert!(s.contains("--dynamic-interval 50"));
+    assert!(s.contains("--ascii-anim-info-interval 1000"));
+    assert!(s.ends_with("--pipe false"));
+}
+```
+
+- [ ] **Step 2: Run and watch them fail**
+
+Run: `cargo test backend:: -- --nocapture`
+Expected: FAIL — `resolve` not found.
+
+- [ ] **Step 3: Implement**
+
+`resolve` follows the Global Constraints order, using the injected `which` and `features` closures. `features` in production runs `<bin> --list-features` and looks for a line equal to `ascii-anim`. `args` builds the vector from the manifest. `supervise` loops: `term.should_quit()` ⇒ `child.kill()`, then `try_wait()`; 16 ms sleep otherwise; returns the exit status.
+
+- [ ] **Step 4: Run tests**
+
+Run: `cargo test backend::`
+Expected: PASS (2 tests).
+
+- [ ] **Step 5: Commit**
+
+```bash
+git add src/backend
+git commit -m "feat: backend resolution and native fastfetch renderer"
+```
+
+---
+
+### Task 7: Fork — logo type, options, and the anim module
+
+**Files:**
+- Modify: `vendor/fastfetch/src/options/logo.h`, `vendor/fastfetch/src/options/logo.c`
+- Create: `vendor/fastfetch/src/logo/anim/anim.h`, `vendor/fastfetch/src/logo/anim/anim.c`
+- Modify: `vendor/fastfetch/src/logo/logo.c`, `vendor/fastfetch/CMakeLists.txt`
+- Test: `vendor/fastfetch/tests/anim.c`
+
+**Interfaces:**
+- Produces:
+  ```c
+  typedef enum FFAsciiAnimTick { FF_ASCII_ANIM_IDLE = 0, FF_ASCII_ANIM_REDRAW, FF_ASCII_ANIM_DONE } FFAsciiAnimTick;
+  typedef struct FFAsciiAnimFrame { uint32_t index; bool done; } FFAsciiAnimFrame;
+  FFAsciiAnimFrame ffAsciiAnimFrameAt(uint64_t elapsedMs, double fps, uint32_t count, uint32_t loops);
+  void ffAsciiAnimPrint(void);
+  FFAsciiAnimTick ffAsciiAnimTick(void);
+  ```
+  New option fields on `FFOptionsLogo`: `double animFps; uint32_t animLoops; uint32_t animInfoIntervalMs;`
+  New enum value: `FF_LOGO_TYPE_ASCII_ANIM`.
+
+- [ ] **Step 1: Write the failing C test**
+
+```c
+#include "fastfetch.h"
+#include "logo/anim/anim.h"
+#include <stdio.h>
+#include <stdlib.h>
+
+#define VERIFY(e) do { if (!(e)) { fprintf(stderr, "anim test failed [%d]: %s\n", __LINE__, #e); exit(1); } } while (0)
+
+static void testFrameAt(void) {
+    // 10 fps, 3 frames: 0ms->0, 99ms->0, 100ms->1, 299ms->2
+    VERIFY(ffAsciiAnimFrameAt(0,   10.0, 3, 0).index == 0);
+    VERIFY(ffAsciiAnimFrameAt(99,  10.0, 3, 0).index == 0);
+    VERIFY(ffAsciiAnimFrameAt(100, 10.0, 3, 0).index == 1);
+    VERIFY(ffAsciiAnimFrameAt(299, 10.0, 3, 0).index == 2);
+    // wraps at 300ms
+    VERIFY(ffAsciiAnimFrameAt(300, 10.0, 3, 0).index == 0);
+    // 1 loop ends at 300ms
+    VERIFY(ffAsciiAnimFrameAt(299, 10.0, 3, 1).done == false);
+    VERIFY(ffAsciiAnimFrameAt(300, 10.0, 3, 1).done == true);
+    // 0 loops never ends
+    VERIFY(ffAsciiAnimFrameAt(99999, 10.0, 3, 0).done == false);
+    // fps 0 is a still: frame 0 forever
+    VERIFY(ffAsciiAnimFrameAt(5000, 0.0, 1, 0).index == 0);
+}
+
+int main(void) {
+    testFrameAt();
+    puts("anim: ok");
+    return 0;
+}
+```
+
+- [ ] **Step 2: Add the CMake target and run it (expect a compile/link failure)**
+
+Add mirroring the spin target:
+
+```cmake
+add_executable(fastfetch-test-anim tests/anim.c)
+target_link_libraries(fastfetch-test-anim PRIVATE libfastfetch)
+```
+
+Run: `cmake -S vendor/fastfetch -B vendor/fastfetch/build -DCMAKE_BUILD_TYPE=Release && cmake --build vendor/fastfetch/build --target fastfetch-test-anim -j`
+Expected: FAIL — `logo/anim/anim.h` not found.
+
+- [ ] **Step 3: Implement the enum, options, and `ffAsciiAnimFrameAt`**
+
+Add the enum value and `FF_LOGO_TYPE_ASCII_ANIM`; init defaults `animFps = 24.0`, `animLoops = 0`, `animInfoIntervalMs = 1000`. Parse in `ffOptionsParseLogoCommandLine`: `--ascii-anim <dir>` sets `source` and `type`; `--ascii-anim-fps`, `--ascii-anim-loop`, `--ascii-anim-info-interval` set their fields. Add `{"ascii-anim", FF_LOGO_TYPE_ASCII_ANIM}` to the `--logo-type` enum table.
+
+`ffAsciiAnimFrameAt` is a pure function: if `fps <= 0` or `count == 0` return `{0, false}`; `total = floor(elapsedMs * fps / 1000)`; `index = total % count`; `done = loops > 0 && total >= (uint64_t) count * loops`.
+
+- [ ] **Step 4: Run the test**
+
+Run: `cmake --build vendor/fastfetch/build --target fastfetch-test-anim -j && ./vendor/fastfetch/build/fastfetch-test-anim`
+Expected: `anim: ok`.
+
+- [ ] **Step 5: Implement `ffAsciiAnimPrint`**
+
+Reads `<source>/manifest.json` with yyjson for `frame_count` and `fps` (cache them in a static), builds `<source>/frames/%06u.ansi`, reads the file, trims one trailing newline, and calls `ffLogoPrintChars(buf, false)`. Hook it into `ffLogoPrint` exactly like spin:
+
+```c
+if (options->type == FF_LOGO_TYPE_ASCII_ANIM) {
+    ffAsciiAnimPrint();
+    return;
+}
+```
+
+Add `src/logo/anim/anim.c` to the `src/logo/` source list in `CMakeLists.txt`.
+
+- [ ] **Step 6: Build and smoke-test a still frame**
+
+```bash
+cmake --build vendor/fastfetch/build -j
+./vendor/fastfetch/build/fastfetch --ascii-anim /tmp/animfixture
+```
+(with `/tmp/animfixture` containing `manifest.json` and `frames/000001.ansi` copied from the spike)
+Expected: the frame appears beside system info. If not, stop and report.
+
+- [ ] **Step 7: Commit**
+
+```bash
+git add vendor/fastfetch patches
+git commit -m "feat(fastfetch): ascii-anim logo type"
+```
+
+---
+
+### Task 8: Fork — dynamic loop integration and feature flag
+
+**Files:**
+- Modify: `vendor/fastfetch/src/fastfetch.c`
+- Modify: `vendor/fastfetch/src/common/impl/init.c`
+- Modify: `vendor/fastfetch/src/logo/anim/anim.c`
+
+**Interfaces:**
+- Consumes: `ffAsciiAnimTick` (Task 7).
+- Produces: `ascii-anim` in `--list-features`; `DONE` exits the dynamic loop with 0.
+
+- [ ] **Step 1: Implement `ffAsciiAnimTick`**
+
+Static state: `startMs`, `lastDrawnIndex`, `printed`. On first call capture `startMs = ffTimeGetTick()`. Compute `ffAsciiAnimFrameAt(now - startMs, animFps, count, animLoops)`. Return `DONE` if `.done`; return `REDRAW` if `.index != lastDrawnIndex` (and update it); else `IDLE`.
+
+- [ ] **Step 2: Wire the dynamic loop**
+
+Replace the spin-only tail with:
+
+```c
+FFAsciiAnimTick anim = ffAsciiAnimTick();
+if (anim == FF_ASCII_ANIM_DONE) {
+    ffLogoPrintRemaining();
+    fputs("\e[J", stdout);
+    fflush(stdout);
+    exit(0);
+}
+if (anim == FF_ASCII_ANIM_REDRAW || ffSpinTick()) {
+    ffLogoPrint();
+}
+```
+
+Gate the hardware re-detection:
+
+```c
+if (instance.config.logo.type != FF_LOGO_TYPE_ASCII_ANIM ||
+    ffTimeGetTick() - lastInfoMs >= instance.config.logo.animInfoIntervalMs) {
+    ffCacheInvalidateAll();
+    lastInfoMs = ffTimeGetTick();
+}
+```
+
+- [ ] **Step 3: Append the feature string**
+
+In `ffListFeatures` (`src/common/impl/init.c`) add `"ascii-anim\n"` unconditionally.
+
+- [ ] **Step 4: Build and verify the probe**
+
+```bash
+cmake --build vendor/fastfetch/build -j
+./vendor/fastfetch/build/fastfetch --list-features | grep -x ascii-anim
+```
+Expected: prints `ascii-anim`.
+
+- [ ] **Step 5: Verify finite loops exit**
+
+Create a 3-frame fixture and run:
+
+```bash
+timeout 10 ./vendor/fastfetch/build/fastfetch --ascii-anim /tmp/animfixture \
+  --ascii-anim-fps 10 --ascii-anim-loop 1 --dynamic-interval 20 --pipe false
+echo "exit=$?"
+```
+Expected: plays once, prints `exit=0`, terminal not left broken.
+
+- [ ] **Step 6: Capture the patch and commit**
+
+```bash
+git -C vendor/fastfetch diff > patches/0001-ascii-anim-logo.patch
+git add vendor/fastfetch patches/0001-ascii-anim-logo.patch
+git commit -m "feat(fastfetch): animate ascii logo in the dynamic loop"
+```
+
+---
+
+### Task 9: Wire the CLI and main flow
+
+**Files:**
+- Create: `src/cli.rs`
+- Modify: `src/main.rs`
+- Test: `tests/cli.rs`
+
+**Interfaces:**
+- Consumes: everything above.
+- Produces: `Args` (clap) and a `run(args)` that returns `anyhow::Result<i32>`.
+
+- [ ] **Step 1: Write the failing integration tests**
+
+```rust
+use std::process::Command;
+
+#[test]
+fn help_lists_the_input_argument() {
+    let out = Command::new(env!("CARGO_BIN_EXE_asciifetch")).arg("--help").output().unwrap();
+    let s = String::from_utf8_lossy(&out.stdout);
+    assert!(s.contains("input"));
+    assert!(s.contains("--backend"));
+}
+
+#[test]
+fn missing_file_exits_one_with_a_message() {
+    let out = Command::new(env!("CARGO_BIN_EXE_asciifetch"))
+        .arg("/nonexistent/nope.mp4").output().unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("nope.mp4"));
+}
+
+#[test]
+fn a_corrupt_input_fails_cleanly() {
+    // Review Focus 5
+    let dir = tempfile::tempdir().unwrap();
+    let bad = dir.path().join("bad.mp4");
+    std::fs::write(&bad, b"not a video").unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_asciifetch")).arg(&bad).output().unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.lines().count() <= 3, "expected a short error, got: {err}");
+}
+```
+
+- [ ] **Step 2: Run and watch them fail**
+
+Run: `cargo test --test cli -- --nocapture`
+Expected: FAIL — binary has no `--help`/input handling.
+
+- [ ] **Step 3: Implement `cli.rs` and `run`**
+
+```rust
+pub struct Args {
+    pub input: std::path::PathBuf,
+    pub width: Option<u16>, pub height: Option<u16>,
+    pub fps: Option<f32>, pub loops: u32,
+    pub color: bool, pub grayscale: bool, pub braille: bool,
+    pub map: Option<String>,
+    pub info_interval_ms: u64,
+    pub fastfetch_args: Option<String>,
+    pub backend: BackendChoice,
+    pub no_key_exit: bool,
+    pub no_cache: bool, pub clear_cache: bool,
+    pub cache_max_size: String,
+    pub no_fetch: bool,
+}
+```
+
+`run`: validate the path exists → `probe` → `Terminal::enter()` (before any rendering, so the cleanup guard covers the whole run) → derive width (`args.width` or `auto_width(term.size().0)`) and fps (`args.fps` or `min(media.fps, 30.0)`; stills get `0.0` and `loops = 1`) → `cache::lookup`; on a miss `render_into` into a tempdir, `cache::commit`, then `cache::sweep` → `backend::resolve` → `Backend::run`.
+
+Flag behaviour: `--no-cache` renders into a tempdir that is deleted on exit; `--clear-cache` clears the cache and continues; `--no-key-exit` makes `should_quit` ignore key events (SIGINT still exits 130); `--no-fetch` runs the renderer with `-l none` and no info column; `--fastfetch-args` is split on whitespace and appended last.
+
+Map exit codes: `Ok`/keypress ⇒ 0, interrupted ⇒ 130, `Err` ⇒ print one line to stderr, `1`.
+
+- [ ] **Step 4: Run tests**
+
+Run: `cargo test --test cli`
+Expected: PASS (3 tests).
+
+- [ ] **Step 5: Commit**
+
+```bash
+git add src/cli.rs src/main.rs tests/cli.rs
+git commit -m "feat: CLI, main flow, and exit codes"
+```
+
+---
+
+### Task 10: Packaging and release
+
+**Files:**
+- Create: `packaging/PKGBUILD`, `README.md`
+- Modify: `Cargo.toml`
+
+**Interfaces:**
+- Produces: a stripped release binary and an AUR-installable package.
+
+- [ ] **Step 1: Add the release profile**
+
+```toml
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
+panic = "abort"
+```
+
+- [ ] **Step 2: Verify size and a clean build**
+
+```bash
+cargo build --release
+cargo clippy --all-targets -- -D warnings
+ls -lh target/release/asciifetch
+```
+Expected: build succeeds, no clippy warnings, binary under 8 MB.
+
+- [ ] **Step 3: Write the PKGBUILD**
+
+`pkgname=asciifetch`, `makedepends=(cargo cmake)`, `depends=(ffmpeg ascii-image-converter fastfetch)`. `build()` runs `cargo build --release --locked` and builds `vendor/fastfetch` with the patch applied via `git apply`, installing the result as `fastfetch-anim`. `package()` installs both binaries and the docs. Do **not** list `fastfetch` in `conflicts`/`provides`.
+
+- [ ] **Step 4: Verify packaging inputs exist**
+
+```bash
+grep -q "fastfetch-anim" packaging/PKGBUILD
+grep -q "ascii-image-converter" packaging/PKGBUILD
+test -f Cargo.lock
+```
+Expected: all succeed.
+
+- [ ] **Step 5: Write the README**
+
+Sections: one-line description, install (`cargo install --path .`, AUR), usage examples (`asciifetch example.mp4`, `-W 40`, `--loop 1`, `--backend compat`), the `fastfetch-anim` vs `fastfetch` resolution order, cache location and `--clear-cache`, requirements, license.
+
+- [ ] **Step 6: Commit**
+
+```bash
+git add Cargo.toml Cargo.lock packaging README.md
+git commit -m "chore: release profile, PKGBUILD, and README"
+```
+
+---
+
+## Self-Review Notes
+
+- Spec coverage: probing (T1), cache+LRU (T2), render+converter (T3), Rust supervisor (T4), compat (T5), native (T6), fork logo/options (T7), fork loop/feature (T8), CLI/exit codes (T9), packaging (T10). Stills are handled in T3 (`fps=0`) and T9 (`loops` forced to 1). `--no-fetch` and `--fastfetch-args` are consumed in T9's `run`.
+- The C tick is pure (`ffAsciiAnimFrameAt`) specifically so it can be tested without a terminal, matching the existing spin test pattern.
+- Any symbol that differs at tag 2.72.0 from the `dev` tree used for this plan: follow the tag and keep the interfaces above.
