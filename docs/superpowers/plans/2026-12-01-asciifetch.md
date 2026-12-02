@@ -424,13 +424,13 @@ Test helpers (in the test module): `opts(cols)` returns a `RenderOptions` with `
 
 - [ ] **Step 3: Implement**
 
-`ffmpeg_args` returns, in order: `-v error -i <input> -vf fps=<fps>,scale=<cols*4>:-1 <out_pattern>`; for stills the filter is `scale=<cols*4>:-1` plus `-vframes 1`. Scaling to 4 px per character cell keeps every mode (braille needs 2 px per cell horizontally, 4 vertically) sharp while making PNG intermediates ~100x smaller and conversion ~30x faster than feeding native resolution.
+`ffmpeg_args` returns, in order: `-y -v error -i <input> -vf fps=<fps>,scale=<cols*4>:-1 -start_number 1 <out_pattern>`; for stills the filter is `scale=<cols*4>:-1` plus `-vframes 1`. Scaling to 4 px per character cell keeps every mode (braille needs 2 px per cell horizontally, 4 vertically) sharp while making PNG intermediates ~100x smaller and conversion ~30x faster than feeding native resolution.
 
 `<fps>` is rendered as an integer when whole (`30`), otherwise with up to three decimals (`29.97`), so cache fingerprints and test expectations are stable. For stills there is no `fps=` term at all.
 
 `converter_args` returns `-W <cols>` (or `-d <cols>,<rows>` when `rows` is set), then at most one art mode in this precedence: `-b` (braille), `-m <map>`, `-g` (grayscale), `-C` (colour); no flag means the converter's default ASCII art. Then the frame path.
 
-`render_into`: create `staging/frames`, run ffmpeg (staging PNGs into `staging/png`), list `*.png` sorted by name, convert them with a `rayon` `par_iter` writing `frames/%06d.ansi` with indices preserving that order, delete the PNG directory, then write `manifest.json` with `schema = SCHEMA`, the effective `fps`, `cols`, `rows` (`0` when unset), `source`, tool versions taken from the first line of `ascii-image-converter --version` and `ffmpeg -version` (trimmed), and `last_used_unix` from the system clock. `frame_count` is the number of `.ansi` files actually written. A non-zero exit from either tool is an error carrying the tool's stderr, and no manifest is written.
+`render_into`: remove and recreate `staging/png` (a killed earlier run must not leave stale frames), create `staging/frames`, run ffmpeg (staging PNGs into `staging/png`), list `*.png` sorted by name, convert them with a `rayon` `par_iter` writing `frames/%06d.ansi` with indices preserving that order, delete the PNG directory, then write `manifest.json` with `schema = SCHEMA`, the effective `fps`, `cols`, `rows` (`0` when unset), `source`, tool versions taken from the first line of `ascii-image-converter --version` and `ffmpeg -version` (trimmed), and `last_used_unix` from the system clock. `frame_count` is the number of `.ansi` files actually written. A non-zero exit from either tool is an error carrying the tool's stderr, and no manifest is written.
 
 - [ ] **Step 4: Run tests**
 
