@@ -73,7 +73,10 @@ fn fps_label(fps: f32) -> String {
     }
     let text = format!("{fps:.3}");
     let trimmed = text.trim_end_matches('0').trim_end_matches('.');
-    if trimmed.is_empty() || trimmed == "-" {
+    if trimmed.is_empty()
+        || trimmed == "-"
+        || trimmed.parse::<f64>().is_ok_and(|value| value == 0.0)
+    {
         "0".to_string()
     } else {
         trimmed.to_string()
@@ -89,6 +92,7 @@ pub fn ffmpeg_args(
 ) -> Vec<String> {
     let width = u32::from(opts.cols.max(1)) * u32::from(PIXELS_PER_CELL);
     let mut args: Vec<String> = vec![
+        "-y".into(),
         "-v".into(),
         "error".into(),
         "-i".into(),
@@ -97,10 +101,10 @@ pub fn ffmpeg_args(
     ];
     match media.kind {
         MediaKind::Animated => args.push(format!("fps={},scale={width}:-1", fps_label(opts.fps))),
-        MediaKind::Still => args.push(format!("scale={width}:-1")),
-    }
-    if media.kind == MediaKind::Still {
-        args.extend(["-vframes".into(), "1".into()]);
+        MediaKind::Still => {
+            args.push(format!("scale={width}:-1"));
+            args.extend(["-vframes".into(), "1".into()]);
+        }
     }
     // Pin the sequence so frame order and filenames never depend on ffmpeg defaults.
     args.extend(["-start_number".into(), "1".into()]);
@@ -148,6 +152,8 @@ pub fn render_into(
 
     let png_dir = staging.join(PNG_DIR);
     let frames_dir = staging.join(FRAMES_DIR);
+    // A killed earlier run may have left intermediates; never let them join this one.
+    cleanup_pngs(&png_dir).with_context(|| format!("failed to clear {}", png_dir.display()))?;
     fs::create_dir_all(&png_dir)
         .with_context(|| format!("failed to create {}", png_dir.display()))?;
     fs::create_dir_all(&frames_dir)
@@ -160,7 +166,7 @@ pub fn render_into(
         .output()
         .with_context(|| format!("failed to run ffmpeg for {}", input.display()))?;
     if !output.status.success() {
-        let _ = fs::remove_dir_all(&png_dir);
+        let _ = cleanup_pngs(&png_dir);
         bail!(
             "ffmpeg failed for {}: {}",
             input.display(),
@@ -171,8 +177,16 @@ pub fn render_into(
     let mut pngs = collect_images(&png_dir)?;
     pngs.sort_by(|a, b| a.file_name().cmp(&b.file_name()));
     if pngs.is_empty() {
-        let _ = fs::remove_dir_all(&png_dir);
-        bail!("ffmpeg produced no frames for {}", input.display());
+        let _ = cleanup_pngs(&png_dir);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let detail = stderr.trim();
+        if detail.is_empty() {
+            bail!("ffmpeg produced no frames for {}", input.display());
+        }
+        bail!(
+            "ffmpeg produced no frames for {}: {detail}",
+            input.display()
+        );
     }
 
     // `par_iter` keeps the collected order, and each output is named from the
@@ -204,13 +218,12 @@ pub fn render_into(
     let written = match rendered {
         Ok(written) => written,
         Err(err) => {
-            let _ = fs::remove_dir_all(&png_dir);
+            let _ = cleanup_pngs(&png_dir);
             return Err(err);
         }
     };
 
-    fs::remove_dir_all(&png_dir)
-        .with_context(|| format!("failed to remove {}", png_dir.display()))?;
+    cleanup_pngs(&png_dir).with_context(|| format!("failed to remove {}", png_dir.display()))?;
 
     let manifest = Manifest {
         schema: cache::SCHEMA,
@@ -253,6 +266,15 @@ fn collect_images(dir: &Path) -> Result<Vec<PathBuf>> {
         }
     }
     Ok(paths)
+}
+
+/// Remove ffmpeg's PNG intermediates; an absent directory is not an error.
+fn cleanup_pngs(dir: &Path) -> std::io::Result<()> {
+    match fs::remove_dir_all(dir) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err),
+    }
 }
 
 /// First line of a tool's version banner, trimmed.
@@ -305,6 +327,16 @@ mod tests {
         }
     }
 
+    fn still_info() -> MediaInfo {
+        MediaInfo {
+            kind: MediaKind::Still,
+            width: 64,
+            height: 48,
+            fps: 0.0,
+            duration_ms: 0,
+        }
+    }
+
     #[test]
     fn ffmpeg_resamples_and_scales() {
         let a = ffmpeg_args(
@@ -323,29 +355,38 @@ mod tests {
     #[test]
     fn converter_flags_follow_options() {
         let mut o = opts(40);
-        o.color = true;
-        let c = converter_args(Path::new("/f.png"), &o).join(" ");
-        assert!(c.contains("-W 40") && c.contains("-C"));
+        let a = converter_args(Path::new("/f.png"), &o);
+        assert!(a.windows(2).any(|w| w[0].as_str() == "-W" && w[1] == "40"));
+        assert!(a.contains(&"-C".to_string()));
+
         o.color = false;
         o.grayscale = true;
-        assert!(
-            converter_args(Path::new("/f.png"), &o)
-                .join(" ")
-                .contains("-g")
-        );
+        let a = converter_args(Path::new("/f.png"), &o);
+        assert!(a.contains(&"-g".to_string()));
+
         o.grayscale = false;
         o.map = Some(" .:-=#@".into());
+        let a = converter_args(Path::new("/f.png"), &o);
+        assert_eq!(a.iter().filter(|x| *x == " .:-=#@").count(), 1);
         assert!(
-            converter_args(Path::new("/f.png"), &o)
-                .join(" ")
-                .contains("-m")
+            a.windows(2)
+                .any(|w| w[0].as_str() == "-m" && w[1] == " .:-=#@")
         );
+        assert!(!a.iter().any(|x| ["-C", "-g", "-b"].contains(&x.as_str())));
+
+        o.rows = Some(20);
+        let a = converter_args(Path::new("/f.png"), &o);
+        assert!(
+            a.windows(2)
+                .any(|w| w[0].as_str() == "-d" && w[1] == "40,20")
+        );
+        assert!(!a.contains(&"-W".to_string()));
+
         o.braille = true;
-        assert!(
-            converter_args(Path::new("/f.png"), &o)
-                .join(" ")
-                .contains("-b")
-        );
+        let a = converter_args(Path::new("/f.png"), &o);
+        assert!(a.contains(&"-b".to_string()));
+        assert!(!a.iter().any(|x| ["-C", "-g", "-m"].contains(&x.as_str())));
+        assert!(!a.contains(&" .:-=#@".to_string()));
     }
 
     #[test]
@@ -441,21 +482,47 @@ mod tests {
         assert!(status.success());
         let staging = dir.path().join("out");
         std::fs::create_dir_all(&staging).unwrap();
-        let m = render_into(
-            &png,
-            &MediaInfo {
-                kind: MediaKind::Still,
-                width: 64,
-                height: 48,
-                fps: 0.0,
-                duration_ms: 0,
-            },
-            &opts(20),
-            &staging,
-        )
-        .unwrap();
+        let info = still_info();
+        let m = render_into(&png, &info, &opts(20), &staging).unwrap();
         assert_eq!(m.frame_count, 1);
         assert_eq!(m.fps, 0.0);
         assert!(staging.join("frames/000001.ansi").exists());
+        assert!(staging.join("manifest.json").exists());
+        assert!(!staging.join("png").exists());
+        let args = ffmpeg_args(&png, &staging.join("png/%06d.png"), &info, &opts(20));
+        assert!(!args.iter().any(|arg| arg.contains("fps=")));
+    }
+
+    #[test]
+    fn stale_intermediates_are_cleared_before_rendering() {
+        let dir = tempfile::tempdir().unwrap();
+        let png = dir.path().join("s.png");
+        let status = std::process::Command::new("ffmpeg")
+            .args([
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc=size=64x48",
+                "-vframes",
+                "1",
+                "-y",
+            ])
+            .arg(&png)
+            .status()
+            .unwrap();
+        assert!(status.success());
+
+        let staging = dir.path().join("out");
+        let stale = staging.join("png");
+        std::fs::create_dir_all(&stale).unwrap();
+        std::fs::write(stale.join("999999.png"), b"junk from a killed run").unwrap();
+
+        let m = render_into(&png, &still_info(), &opts(20), &staging).unwrap();
+        assert_eq!(m.frame_count, 1);
+        assert!(staging.join("frames/000001.ansi").exists());
+        assert!(!staging.join("frames/999999.ansi").exists());
+        assert!(!staging.join("png").exists());
     }
 }
