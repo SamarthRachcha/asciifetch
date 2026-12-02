@@ -1,3 +1,19 @@
-/target
-/build
+# Rust build output
+/target/
+**/*.rs.bk
+
+# Patch and packaging artifacts
+*.orig
+*.rej
 *.tmp
+/packaging/src/
+/packaging/pkg/
+*.pkg.tar.*
+
+# Local scratch workspace used by the implementation workflow
+.superpowers/
+
+# Editor / OS noise
+.DS_Store
+*.swp
+*~
