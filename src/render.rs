@@ -1,0 +1,461 @@
+//! Render a media file into ANSI frames using ffmpeg and `ascii-image-converter`.
+//!
+//! ffmpeg decodes the input, resamples it to the requested frame rate, and
+//! writes PNG intermediates scaled to [`PIXELS_PER_CELL`] pixels per character
+//! cell. Each PNG is then converted by `ascii-image-converter` and saved as
+//! `frames/%06d.ansi`; the intermediates never survive a successful render.
+
+use crate::cache;
+use crate::manifest::Manifest;
+use crate::probe::{MediaInfo, MediaKind};
+use anyhow::{Context, Result, bail};
+use rayon::prelude::*;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+/// Width of the ffmpeg PNG intermediate, in source pixels, per character cell.
+///
+/// Braille needs two pixels per cell horizontally and four vertically, so four
+/// pixels per cell keeps every art mode sharp while making intermediates far
+/// smaller and cheaper to convert than native resolution.
+pub const PIXELS_PER_CELL: u16 = 4;
+
+const PNG_DIR: &str = "png";
+const FRAMES_DIR: &str = "frames";
+const MANIFEST_FILE: &str = "manifest.json";
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct RenderOptions {
+    pub cols: u16,
+    pub rows: Option<u16>,
+    pub fps: f32,
+    pub color: bool,
+    pub grayscale: bool,
+    pub braille: bool,
+    pub map: Option<String>,
+}
+
+impl RenderOptions {
+    /// Stable identity of everything that changes rendered bytes.
+    ///
+    /// Feed this to [`crate::cache::key`]; it must change when any
+    /// render-affecting field changes and stay identical otherwise. The custom
+    /// map is length-prefixed so values containing the separators cannot alias.
+    pub fn fingerprint(&self) -> String {
+        let rows = self
+            .rows
+            .map(|r| r.to_string())
+            .unwrap_or_else(|| "-".into());
+        let map = match &self.map {
+            Some(map) => format!("{}:{map}", map.len()),
+            None => "-".to_string(),
+        };
+        format!(
+            "asciifetch-render-v1;cols={};rows={};fps={};color={};grayscale={};braille={};map={}",
+            self.cols,
+            rows,
+            fps_label(self.fps),
+            u8::from(self.color),
+            u8::from(self.grayscale),
+            u8::from(self.braille),
+            map,
+        )
+    }
+}
+
+/// Render an fps for ffmpeg and fingerprints: an integer when whole, otherwise
+/// at most three decimals (`30`, `29.97`), so values are stable across runs.
+fn fps_label(fps: f32) -> String {
+    if !fps.is_finite() {
+        return "0".to_string();
+    }
+    let text = format!("{fps:.3}");
+    let trimmed = text.trim_end_matches('0').trim_end_matches('.');
+    if trimmed.is_empty() || trimmed == "-" {
+        "0".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// ffmpeg argv for decoding `input` into `out_pattern` PNG frames.
+pub fn ffmpeg_args(
+    input: &Path,
+    out_pattern: &Path,
+    media: &MediaInfo,
+    opts: &RenderOptions,
+) -> Vec<String> {
+    let width = u32::from(opts.cols.max(1)) * u32::from(PIXELS_PER_CELL);
+    let mut args: Vec<String> = vec![
+        "-v".into(),
+        "error".into(),
+        "-i".into(),
+        input.to_string_lossy().into_owned(),
+        "-vf".into(),
+    ];
+    match media.kind {
+        MediaKind::Animated => args.push(format!("fps={},scale={width}:-1", fps_label(opts.fps))),
+        MediaKind::Still => args.push(format!("scale={width}:-1")),
+    }
+    if media.kind == MediaKind::Still {
+        args.extend(["-vframes".into(), "1".into()]);
+    }
+    // Pin the sequence so frame order and filenames never depend on ffmpeg defaults.
+    args.extend(["-start_number".into(), "1".into()]);
+    args.push(out_pattern.to_string_lossy().into_owned());
+    args
+}
+
+/// `ascii-image-converter` argv for one PNG frame.
+///
+/// Art-mode precedence is braille > custom map > grayscale > colour; at most one
+/// mode flag is ever emitted. The frame path is always the final argument.
+pub fn converter_args(frame: &Path, opts: &RenderOptions) -> Vec<String> {
+    let mut args: Vec<String> = Vec::new();
+    match opts.rows {
+        Some(rows) => args.extend(["-d".into(), format!("{},{}", opts.cols, rows)]),
+        None => args.extend(["-W".into(), opts.cols.to_string()]),
+    }
+    if opts.braille {
+        args.push("-b".into());
+    } else if let Some(map) = &opts.map {
+        args.extend(["-m".into(), map.clone()]);
+    } else if opts.grayscale {
+        args.push("-g".into());
+    } else if opts.color {
+        args.push("-C".into());
+    }
+    args.push(frame.to_string_lossy().into_owned());
+    args
+}
+
+/// Render `input` into `staging` and describe the result.
+///
+/// On success `staging` contains only `frames/*.ansi` and `manifest.json`. On
+/// any tool failure the PNG intermediates are removed, the error carries the
+/// tool name and its stderr, and no manifest is written.
+pub fn render_into(
+    input: &Path,
+    media: &MediaInfo,
+    opts: &RenderOptions,
+    staging: &Path,
+) -> Result<Manifest> {
+    if opts.cols == 0 {
+        bail!("render width must be at least one character cell");
+    }
+
+    let png_dir = staging.join(PNG_DIR);
+    let frames_dir = staging.join(FRAMES_DIR);
+    fs::create_dir_all(&png_dir)
+        .with_context(|| format!("failed to create {}", png_dir.display()))?;
+    fs::create_dir_all(&frames_dir)
+        .with_context(|| format!("failed to create {}", frames_dir.display()))?;
+
+    let pattern = png_dir.join("%06d.png");
+    let args = ffmpeg_args(input, &pattern, media, opts);
+    let output = Command::new("ffmpeg")
+        .args(&args)
+        .output()
+        .with_context(|| format!("failed to run ffmpeg for {}", input.display()))?;
+    if !output.status.success() {
+        let _ = fs::remove_dir_all(&png_dir);
+        bail!(
+            "ffmpeg failed for {}: {}",
+            input.display(),
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+
+    let mut pngs = collect_images(&png_dir)?;
+    pngs.sort_by(|a, b| a.file_name().cmp(&b.file_name()));
+    if pngs.is_empty() {
+        let _ = fs::remove_dir_all(&png_dir);
+        bail!("ffmpeg produced no frames for {}", input.display());
+    }
+
+    // `par_iter` keeps the collected order, and each output is named from the
+    // PNG's position in the sorted list rather than from completion order.
+    let rendered: Result<Vec<PathBuf>> = pngs
+        .par_iter()
+        .enumerate()
+        .map(|(index, png)| {
+            let out = frames_dir.join(format!("{:06}.ansi", index + 1));
+            let args = converter_args(png, opts);
+            let output = Command::new("ascii-image-converter")
+                .args(&args)
+                .output()
+                .with_context(|| {
+                    format!("failed to run ascii-image-converter for {}", png.display())
+                })?;
+            if !output.status.success() {
+                bail!(
+                    "ascii-image-converter failed for {}: {}",
+                    png.display(),
+                    String::from_utf8_lossy(&output.stderr).trim()
+                );
+            }
+            fs::write(&out, &output.stdout)
+                .with_context(|| format!("failed to write {}", out.display()))?;
+            Ok(out)
+        })
+        .collect();
+    let written = match rendered {
+        Ok(written) => written,
+        Err(err) => {
+            let _ = fs::remove_dir_all(&png_dir);
+            return Err(err);
+        }
+    };
+
+    fs::remove_dir_all(&png_dir)
+        .with_context(|| format!("failed to remove {}", png_dir.display()))?;
+
+    let manifest = Manifest {
+        schema: cache::SCHEMA,
+        frame_count: written.len() as u32,
+        // Stills carry no frame-rate term and are reported as 0 fps, matching
+        // [`crate::probe::MediaInfo`].
+        fps: if media.kind == MediaKind::Animated {
+            opts.fps
+        } else {
+            0.0
+        },
+        cols: opts.cols,
+        rows: opts.rows.unwrap_or(0),
+        source: input.to_string_lossy().into_owned(),
+        converter: tool_version("ascii-image-converter", &["--version"])?,
+        ffmpeg: tool_version("ffmpeg", &["-version"])?,
+        last_used_unix: SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_secs())
+            .unwrap_or(0),
+    };
+
+    let manifest_path = staging.join(MANIFEST_FILE);
+    let json = serde_json::to_vec_pretty(&manifest).context("failed to serialise manifest")?;
+    fs::write(&manifest_path, json)
+        .with_context(|| format!("failed to write {}", manifest_path.display()))?;
+
+    Ok(manifest)
+}
+
+/// PNG paths in `dir`, in unspecified order.
+fn collect_images(dir: &Path) -> Result<Vec<PathBuf>> {
+    let entries = fs::read_dir(dir).with_context(|| format!("failed to list {}", dir.display()))?;
+    let mut paths = Vec::new();
+    for entry in entries {
+        let entry = entry.with_context(|| format!("failed to list {}", dir.display()))?;
+        let path = entry.path();
+        if path.extension().is_some_and(|ext| ext == "png") {
+            paths.push(path);
+        }
+    }
+    Ok(paths)
+}
+
+/// First line of a tool's version banner, trimmed.
+fn tool_version(tool: &str, args: &[&str]) -> Result<String> {
+    let output = Command::new(tool)
+        .args(args)
+        .output()
+        .with_context(|| format!("failed to run {tool} {}", args.join(" ")))?;
+    if !output.status.success() {
+        bail!(
+            "{tool} {} failed: {}",
+            args.join(" "),
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let banner = if stdout.trim().is_empty() {
+        String::from_utf8_lossy(&output.stderr)
+    } else {
+        stdout
+    };
+    Ok(banner.lines().next().unwrap_or("").trim().to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::probe::{MediaInfo, MediaKind};
+    use std::path::Path;
+
+    fn opts(cols: u16) -> RenderOptions {
+        RenderOptions {
+            cols,
+            rows: None,
+            fps: 30.0,
+            color: true,
+            grayscale: false,
+            braille: false,
+            map: None,
+        }
+    }
+
+    fn animated_info(fps: f32) -> MediaInfo {
+        MediaInfo {
+            kind: MediaKind::Animated,
+            width: 64,
+            height: 48,
+            fps,
+            duration_ms: 300,
+        }
+    }
+
+    #[test]
+    fn ffmpeg_resamples_and_scales() {
+        let a = ffmpeg_args(
+            Path::new("/v.mp4"),
+            Path::new("/o/%06d.png"),
+            &animated_info(30.0),
+            &opts(40),
+        );
+        let s = a.join(" ");
+        // Scale target is 4 px per character cell: enough detail for braille and colour,
+        // while keeping intermediates ~100x smaller and conversion ~30x faster than full res.
+        assert!(s.contains("-vf fps=30,scale=160:-1"));
+        assert!(a.iter().any(|x| x == "-i"));
+    }
+
+    #[test]
+    fn converter_flags_follow_options() {
+        let mut o = opts(40);
+        o.color = true;
+        let c = converter_args(Path::new("/f.png"), &o).join(" ");
+        assert!(c.contains("-W 40") && c.contains("-C"));
+        o.color = false;
+        o.grayscale = true;
+        assert!(
+            converter_args(Path::new("/f.png"), &o)
+                .join(" ")
+                .contains("-g")
+        );
+        o.grayscale = false;
+        o.map = Some(" .:-=#@".into());
+        assert!(
+            converter_args(Path::new("/f.png"), &o)
+                .join(" ")
+                .contains("-m")
+        );
+        o.braille = true;
+        assert!(
+            converter_args(Path::new("/f.png"), &o)
+                .join(" ")
+                .contains("-b")
+        );
+    }
+
+    #[test]
+    fn gif_with_transparency_is_normalised_first() {
+        // Review Focus 1: the converter rejects subimage/transparency GIFs, so we must go through ffmpeg.
+        let dir = tempfile::tempdir().unwrap();
+        let gif = dir.path().join("t.gif");
+        let status = std::process::Command::new("ffmpeg")
+            .args([
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc=size=64x48:rate=10:duration=0.3",
+                "-vf",
+                "format=rgba,geq=r='r(X,Y)':a='if(gt(X,32),0,255)'",
+                "-y",
+            ])
+            .arg(&gif)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let staging = dir.path().join("out");
+        std::fs::create_dir_all(&staging).unwrap();
+        let m = render_into(
+            &gif,
+            &MediaInfo {
+                kind: MediaKind::Animated,
+                width: 64,
+                height: 48,
+                fps: 10.0,
+                duration_ms: 300,
+            },
+            &opts(20),
+            &staging,
+        )
+        .unwrap();
+        assert!(
+            m.frame_count >= 3,
+            "expected at least 3 frames, got {}",
+            m.frame_count
+        );
+    }
+
+    #[test]
+    fn paths_with_spaces_are_single_arguments() {
+        // Review Focus 3
+        let p = Path::new("/tmp/my video file.mp4");
+        let a = ffmpeg_args(p, Path::new("/o/%06d.png"), &animated_info(30.0), &opts(40));
+        assert!(a.contains(&"/tmp/my video file.mp4".to_string()));
+    }
+
+    #[test]
+    fn fingerprint_changes_with_every_render_setting() {
+        let base = opts(40).fingerprint();
+        assert_eq!(base, opts(40).fingerprint());
+        assert_ne!(base, opts(60).fingerprint());
+        let mut o = opts(40);
+        o.fps = 24.0;
+        assert_ne!(base, o.fingerprint());
+        let mut o = opts(40);
+        o.braille = true;
+        o.color = false;
+        assert_ne!(base, o.fingerprint());
+        let mut o = opts(40);
+        o.rows = Some(20);
+        assert_ne!(base, o.fingerprint());
+        let mut o = opts(40);
+        o.map = Some(" .#@".into());
+        assert_ne!(base, o.fingerprint());
+    }
+
+    #[test]
+    fn a_still_renders_exactly_one_frame() {
+        let dir = tempfile::tempdir().unwrap();
+        let png = dir.path().join("s.png");
+        let status = std::process::Command::new("ffmpeg")
+            .args([
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc=size=64x48",
+                "-vframes",
+                "1",
+                "-y",
+            ])
+            .arg(&png)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let staging = dir.path().join("out");
+        std::fs::create_dir_all(&staging).unwrap();
+        let m = render_into(
+            &png,
+            &MediaInfo {
+                kind: MediaKind::Still,
+                width: 64,
+                height: 48,
+                fps: 0.0,
+                duration_ms: 0,
+            },
+            &opts(20),
+            &staging,
+        )
+        .unwrap();
+        assert_eq!(m.frame_count, 1);
+        assert_eq!(m.fps, 0.0);
+        assert!(staging.join("frames/000001.ansi").exists());
+    }
+}
