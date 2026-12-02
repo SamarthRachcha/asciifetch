@@ -320,6 +320,7 @@ git commit -m "feat: content-addressed render cache with LRU sweep"
   pub fn ffmpeg_args(input: &std::path::Path, out_pattern: &std::path::Path, media: &MediaInfo, opts: &RenderOptions) -> Vec<String>
   pub fn converter_args(frame: &std::path::Path, opts: &RenderOptions) -> Vec<String>
   pub fn render_into(input: &std::path::Path, media: &MediaInfo, opts: &RenderOptions, staging: &std::path::Path) -> anyhow::Result<Manifest>
+  pub const PIXELS_PER_CELL: u16 = 4;
   ```
 
 - [ ] **Step 1: Write the failing tests**
@@ -329,7 +330,9 @@ git commit -m "feat: content-addressed render cache with LRU sweep"
 fn ffmpeg_resamples_and_scales() {
     let a = ffmpeg_args(Path::new("/v.mp4"), Path::new("/o/%06d.png"), &animated_info(30.0), &opts(40));
     let s = a.join(" ");
-    assert!(s.contains("-vf fps=30,scale=40:-1"));
+    // Scale target is 4 px per character cell: enough detail for braille and colour,
+    // while keeping intermediates ~100x smaller and conversion ~30x faster than full res.
+    assert!(s.contains("-vf fps=30,scale=160:-1"));
     assert!(a.iter().any(|x| x == "-i"));
 }
 
@@ -373,6 +376,43 @@ fn paths_with_spaces_are_single_arguments() {
     let a = ffmpeg_args(p, Path::new("/o/%06d.png"), &animated_info(30.0), &opts(40));
     assert!(a.contains(&"/tmp/my video file.mp4".to_string()));
 }
+
+#[test]
+fn fingerprint_changes_with_every_render_setting() {
+    let base = opts(40).fingerprint();
+    assert_eq!(base, opts(40).fingerprint());
+    assert_ne!(base, opts(60).fingerprint());
+    let mut o = opts(40);
+    o.fps = 24.0;
+    assert_ne!(base, o.fingerprint());
+    let mut o = opts(40);
+    o.braille = true;
+    o.color = false;
+    assert_ne!(base, o.fingerprint());
+    let mut o = opts(40);
+    o.rows = Some(20);
+    assert_ne!(base, o.fingerprint());
+    let mut o = opts(40);
+    o.map = Some(" .#@".into());
+    assert_ne!(base, o.fingerprint());
+}
+
+#[test]
+fn a_still_renders_exactly_one_frame() {
+    let dir = tempfile::tempdir().unwrap();
+    let png = dir.path().join("s.png");
+    let status = std::process::Command::new("ffmpeg")
+        .args(["-v","error","-f","lavfi","-i","testsrc=size=64x48","-vframes","1","-y"])
+        .arg(&png).status().unwrap();
+    assert!(status.success());
+    let staging = dir.path().join("out");
+    std::fs::create_dir_all(&staging).unwrap();
+    let m = render_into(&png, &MediaInfo{kind:MediaKind::Still,width:64,height:48,fps:0.0,duration_ms:0},
+                        &opts(20), &staging).unwrap();
+    assert_eq!(m.frame_count, 1);
+    assert_eq!(m.fps, 0.0);
+    assert!(staging.join("frames/000001.ansi").exists());
+}
 ```
 
 - [ ] **Step 2: Run and watch them fail**
@@ -384,14 +424,18 @@ Test helpers (in the test module): `opts(cols)` returns a `RenderOptions` with `
 
 - [ ] **Step 3: Implement**
 
-`ffmpeg_args` returns, in order: `-v error -i <input> -vf fps=<fps>,scale=<cols>:-1 <out_pattern>`; for stills the filter is `scale=<cols>:-1`. `converter_args` returns `-W <cols>`, then exactly one of `-C` / `-g` / `-m <map>` / `-b`, then `--font-color`-free defaults, then the frame path. If `rows` is set, use `-d <cols>,<rows>` instead of `-W`.
+`ffmpeg_args` returns, in order: `-v error -i <input> -vf fps=<fps>,scale=<cols*4>:-1 <out_pattern>`; for stills the filter is `scale=<cols*4>:-1` plus `-vframes 1`. Scaling to 4 px per character cell keeps every mode (braille needs 2 px per cell horizontally, 4 vertically) sharp while making PNG intermediates ~100x smaller and conversion ~30x faster than feeding native resolution.
 
-`render_into`: create `staging/frames`, run ffmpeg, list `*.png` sorted, convert them with a `rayon` `par_iter` writing `frames/%06d.ansi`, delete the PNGs, write `manifest.json` with tool versions from `ascii-image-converter --version` and `ffmpeg -version`. `frame_count` is the number of `.ansi` files.
+`<fps>` is rendered as an integer when whole (`30`), otherwise with up to three decimals (`29.97`), so cache fingerprints and test expectations are stable. For stills there is no `fps=` term at all.
+
+`converter_args` returns `-W <cols>` (or `-d <cols>,<rows>` when `rows` is set), then at most one art mode in this precedence: `-b` (braille), `-m <map>`, `-g` (grayscale), `-C` (colour); no flag means the converter's default ASCII art. Then the frame path.
+
+`render_into`: create `staging/frames`, run ffmpeg (staging PNGs into `staging/png`), list `*.png` sorted by name, convert them with a `rayon` `par_iter` writing `frames/%06d.ansi` with indices preserving that order, delete the PNG directory, then write `manifest.json` with `schema = SCHEMA`, the effective `fps`, `cols`, `rows` (`0` when unset), `source`, tool versions taken from the first line of `ascii-image-converter --version` and `ffmpeg -version` (trimmed), and `last_used_unix` from the system clock. `frame_count` is the number of `.ansi` files actually written. A non-zero exit from either tool is an error carrying the tool's stderr, and no manifest is written.
 
 - [ ] **Step 4: Run tests**
 
 Run: `cargo test render::`
-Expected: PASS (4 tests).
+Expected: PASS (6 tests).
 
 - [ ] **Step 5: Commit**
 
