@@ -569,7 +569,7 @@ git commit -m "feat: terminal supervisor with raw mode and key handling"
 #[test]
 fn sgr_escapes_and_wide_chars_do_not_count() {
     assert_eq!(visible_width("\x1b[38;2;1;2;3mab\x1b[0m"), 2);
-    assert_eq!(visible_width("a漢b"), 3); // 漢 counts as 2 cells
+    assert_eq!(visible_width("a漢b"), 4); // 1 + 2 + 1 cells
 }
 
 #[test]
