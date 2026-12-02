@@ -647,23 +647,31 @@ git commit -m "feat: ANSI-aware side-by-side compositor"
 **Files:**
 - Create: `src/backend/native.rs`
 - Modify: `src/backend/mod.rs`, `src/main.rs`
-- Test: inline `#[cfg(test)]` in `src/backend/mod.rs`
+- Test: inline `#[cfg(test)]` in `src/backend/mod.rs` and `src/backend/compat.rs`
 
 **Interfaces:**
 - Produces:
   ```rust
   pub enum BackendChoice { Auto, Native, Compat }   // lives here; cli.rs re-uses it
   pub enum Backend { Native { fastfetch_anim: PathBuf }, Compat { fastfetch: PathBuf } }
-  pub struct RunOpts { pub info_interval_ms: u64, pub passthrough: Vec<String>, pub no_fetch: bool, pub no_key_exit: bool }
+  pub struct RunOpts {
+      pub info_interval_ms: u64,
+      pub passthrough: Vec<String>,
+      pub no_fetch: bool,
+      pub no_key_exit: bool,
+      pub loops: u32,
+  }
   impl Backend {
       pub fn run(&self, dir: &Path, manifest: &Manifest, opts: &RunOpts, term: &mut Terminal) -> anyhow::Result<()>;
   }
   pub fn resolve(choice: BackendChoice, env: Option<&str>, which: impl Fn(&str) -> Option<PathBuf>, features: impl Fn(&Path) -> bool) -> Backend
-  pub fn supervise(mut child: std::process::Child, term: &mut Terminal) -> anyhow::Result<std::process::ExitStatus>
+  pub fn supervise(child: std::process::Child, term: &mut Terminal, quit_on_key: bool) -> anyhow::Result<ExitStatus>
   // native.rs
-  pub fn args(dir: &Path, manifest: &Manifest, info_interval_ms: u64, passthrough: &[String]) -> Vec<String>
+  pub fn args(dir: &Path, manifest: &Manifest, info_interval_ms: u64, loops: u32, passthrough: &[String]) -> Vec<String>
+  // compat.rs (adds to Task 5)
+  pub fn frame_at(elapsed_ms: u64, fps: f32, count: u32, loops: u32) -> Option<u32>
   ```
-- Consumes: `Manifest` (Task 2), `Terminal` + `compose_ready` (Task 4), `compat::{compose, info_command}` (Task 5). `RunOpts` exists so this task does not depend on `cli::Args`, which Task 9 defines later.
+- Consumes: `Manifest` (Task 2), `Terminal` + `compose_ready` (Task 4), `compat::{compose, info_command, color_enabled}` (Task 5).
 
 - [ ] **Step 1: Write the failing tests**
 
@@ -685,19 +693,46 @@ fn resolution_prefers_env_then_anim_then_feature_probe() {
 
     let b = resolve(BackendChoice::Compat, Some("/env/ff"), |_| None, |_| true);
     assert!(matches!(b, Backend::Compat{..}));
+
+    // An explicit env override that does not exist must not become a broken Native.
+    let b = resolve(BackendChoice::Auto, Some("/missing/ff"), |n| (n == "fastfetch").then(|| "/usr/bin/fastfetch".into()), |_| false);
+    assert!(matches!(b, Backend::Compat{..}));
 }
 
 #[test]
 fn native_args_pass_the_effective_rate() {
     let m = Manifest { schema: 1, frame_count: 30, fps: 20.0, cols: 40, rows: 20,
         source: "x".into(), converter: "1.13.1".into(), ffmpeg: "8".into(), last_used_unix: 0 };
-    let a = args(Path::new("/cache/k"), &m, 1000, &["--pipe".into(), "false".into()]);
+    let a = args(Path::new("/cache/k"), &m, 1000, 0, &["--pipe".into(), "false".into()]);
     let s = a.join(" ");
     assert!(s.contains("--ascii-anim /cache/k"));
     assert!(s.contains("--ascii-anim-fps 20"));
     assert!(s.contains("--dynamic-interval 50"));
     assert!(s.contains("--ascii-anim-info-interval 1000"));
     assert!(s.ends_with("--pipe false"));
+}
+
+#[test]
+fn native_args_include_finite_loops_only_when_set() {
+    let m = Manifest { schema: 1, frame_count: 3, fps: 10.0, cols: 40, rows: 0,
+        source: "x".into(), converter: "c".into(), ffmpeg: "f".into(), last_used_unix: 0 };
+    let s = args(Path::new("/k"), &m, 1000, 2, &[]).join(" ");
+    assert!(s.contains("--ascii-anim-loop 2"));
+    let s = args(Path::new("/k"), &m, 1000, 0, &[]).join(" ");
+    assert!(!s.contains("--ascii-anim-loop"));
+}
+
+#[test]
+fn frame_at_matches_the_c_implementation() {
+    assert_eq!(frame_at(0,    10.0, 3, 0), Some(0));
+    assert_eq!(frame_at(99,   10.0, 3, 0), Some(0));
+    assert_eq!(frame_at(100,  10.0, 3, 0), Some(1));
+    assert_eq!(frame_at(299,  10.0, 3, 0), Some(2));
+    assert_eq!(frame_at(300,  10.0, 3, 0), Some(0));
+    assert_eq!(frame_at(299,  10.0, 3, 1), Some(2));
+    assert_eq!(frame_at(300,  10.0, 3, 1), None);
+    assert_eq!(frame_at(99999, 10.0, 3, 0), Some(0));
+    assert_eq!(frame_at(5000,  0.0, 1, 0), Some(0));
 }
 ```
 
@@ -708,14 +743,22 @@ Expected: FAIL — `resolve` not found.
 
 - [ ] **Step 3: Implement**
 
-`resolve` follows the Global Constraints order, using the injected `which` and `features` closures. `features` in production runs `<bin> --list-features` and looks for a line equal to `ascii-anim`. `args` builds the vector from the manifest. `supervise` loops: `term.should_quit()` ⇒ `child.kill()`, then `try_wait()`; 16 ms sleep otherwise; returns the exit status.
+`resolve` follows the Global Constraints order: an explicit `$ASCIIFETCH_FASTFETCH` is used as Native only when the path exists; then `fastfetch-anim` on PATH is Native; then `fastfetch` on PATH is Native **iff** `features(bin)` is true; else Compat with the resolved `fastfetch` (or the literal `fastfetch` when not found on PATH). `BackendChoice::Compat` skips all probes except `which("fastfetch")`. The production `features` closure runs `<bin> --list-features` and looks for a line exactly equal to `ascii-anim`; the production `which` walks `$PATH`.
 
-`Backend::run` has two arms. **Native:** build argv with `native::args`, spawn `fastfetch-anim` with stdout and stderr inherited, then `supervise`. **Compat:** loop until `should_quit()`; call `term.compose_ready()`; re-run `info_command` only when `info_interval_ms` has elapsed; read `frames/%06u.ansi` in order (wrapping by `manifest.frame_count`); `compose(&art_lines, &info_lines, 2)`; write each line; sleep `1000.0 / manifest.fps` (or `50 ms` when fps is 0). `no_fetch` ⇒ empty info column; `no_key_exit` ⇒ `should_quit` only honours the signal flag.
+`native::args`: `--ascii-anim <dir>`, `--ascii-anim-fps <fps>` (same integer/3-decimal formatting as the renderer), `--dynamic-interval <max(16, round(1000/fps))>`, `--ascii-anim-info-interval <ms>`, `--ascii-anim-loop <n>` only when `n > 0`, then the passthrough args verbatim. For a still (`fps == 0`) emit **no** `--dynamic-interval` and no loop, so fastfetch prints one frame and exits.
+
+`supervise` polls `term.should_quit()` (or only `term.interrupted()` when `quit_on_key` is false) every 16 ms; on quit it kills the child, then waits and returns the status. It must reap the child on every path, including an error.
+
+`compat::frame_at` mirrors the C tick exactly: `total = floor(elapsed_ms * fps / 1000)`; if `fps <= 0` or `count == 0` return `Some(0)`; `index = total % count`; `None` when `loops > 0 && total >= count * loops`, else `Some(index)`.
+
+`Backend::run` arms:
+- **Native:** build argv; spawn with stdout/stderr/stdin inherited (fastfetch never reads stdin, but inheriting keeps its terminal assumptions intact); `supervise`.
+- **Compat:** if `manifest.fps == 0.0`, compose one frame, write it, flush, return. Otherwise loop from `Instant::now()`: check quit; `frame_at` → `None` means done (return); `term.compose_ready()`; refresh info only when `info_interval_ms` elapsed (or `no_fetch`); read `frames/%06u.ansi`, split into lines, drop the trailing empty line; `compose(&art, &info, 2)`; write each line followed by `\r\n` (raw mode does not return the carriage); flush; sleep the remainder of `1e9/fps` ns, never below 1 ms, measuring loop elapsed so time dropped frames do not drift.
 
 - [ ] **Step 4: Run tests**
 
 Run: `cargo test backend::`
-Expected: PASS (2 tests).
+Expected: PASS (4 tests).
 
 - [ ] **Step 5: Commit**
 
