@@ -8,8 +8,9 @@ use crate::manifest::Manifest;
 use anyhow::{Context, Result};
 use std::fs;
 use std::io;
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// Version of the on-disk entry layout; see [`Manifest::schema`].
 pub const SCHEMA: u32 = 1;
@@ -36,7 +37,9 @@ pub fn key(path: &Path, opts: &str) -> Result<String> {
     let meta = fs::metadata(path).with_context(|| format!("failed to stat {}", path.display()))?;
 
     let mut hasher = blake3::Hasher::new();
-    field(&mut hasher, path.to_string_lossy().as_bytes());
+    // Hash the raw path bytes: `to_string_lossy` would fold distinct
+    // non-UTF-8 paths onto the same replacement-character string.
+    field(&mut hasher, path.as_os_str().as_bytes());
     field(&mut hasher, &meta.len().to_le_bytes());
     match mtime_nanos(&meta) {
         Some(nanos) => {
@@ -86,9 +89,14 @@ pub fn lookup(key: &str) -> Result<Option<Manifest>> {
     lookup_at(&root(), key)
 }
 
+/// A key must be a plain single path component: never let a malformed key walk
+/// out of the root (and possibly delete it).
+fn valid_key(key: &str) -> bool {
+    !key.is_empty() && !key.contains('/') && !key.contains('\\') && !key.contains("..")
+}
+
 fn lookup_at(root: &Path, key: &str) -> Result<Option<Manifest>> {
-    // Never let a malformed key walk out of the root (and possibly delete it).
-    if key.is_empty() || key.contains('/') || key.contains('\\') || key.contains("..") {
+    if !valid_key(key) {
         return Ok(None);
     }
     let dir = entry_dir_at(root, key);
@@ -109,16 +117,23 @@ fn lookup_at(root: &Path, key: &str) -> Result<Option<Manifest>> {
         }
     };
     if manifest.schema != SCHEMA {
+        // Written under an older layout: treat it as a miss and evict it so the
+        // sweep does not keep paying for it.
+        let _ = fs::remove_dir_all(&dir);
         return Ok(None);
     }
 
     let Ok(frames) = fs::read_dir(dir.join(FRAMES)) else {
         return Ok(None);
     };
-    if !frames
-        .flatten()
-        .any(|entry| entry.file_name().to_string_lossy().ends_with(".ansi"))
-    {
+    let has_frame = frames.flatten().any(|entry| {
+        entry
+            .file_type()
+            .map(|kind| kind.is_file())
+            .unwrap_or(false)
+            && entry.file_name().to_string_lossy().ends_with(".ansi")
+    });
+    if !has_frame {
         return Ok(None);
     }
     Ok(Some(manifest))
@@ -134,6 +149,9 @@ pub fn commit(key: &str, staging: &Path, manifest: &Manifest) -> Result<()> {
 }
 
 fn commit_at(root: &Path, key: &str, staging: &Path, manifest: &Manifest) -> Result<()> {
+    if !valid_key(key) {
+        anyhow::bail!("refusing to commit under invalid cache key {key:?}");
+    }
     write_manifest(&staging.join(MANIFEST), manifest)?;
     fs::create_dir_all(root)
         .with_context(|| format!("failed to create cache dir {}", root.display()))?;
@@ -215,6 +233,9 @@ pub fn touch(key: &str) -> Result<()> {
 }
 
 fn touch_at(root: &Path, key: &str) -> Result<()> {
+    if !valid_key(key) {
+        return Ok(());
+    }
     let path = entry_dir_at(root, key).join(MANIFEST);
     let raw = match fs::read(&path) {
         Ok(raw) => raw,
@@ -228,13 +249,23 @@ fn touch_at(root: &Path, key: &str) -> Result<()> {
     };
 
     manifest.last_used_unix = now_unix();
-    write_manifest(&path, &manifest)?;
-    fs::File::options()
-        .write(true)
-        .open(&path)
-        .and_then(|file| file.set_modified(SystemTime::now()))
-        .with_context(|| format!("failed to refresh mtime of {}", path.display()))?;
-    Ok(())
+    // `fs::write` truncates and rewrites, which already bumps the mtime.
+    match write_manifest(&path, &manifest) {
+        Ok(()) => Ok(()),
+        // The entry vanished underneath us: not an error for a best-effort
+        // LRU refresh.
+        Err(err) if is_not_found(&err) => Ok(()),
+        Err(err) => Err(err),
+    }
+}
+
+/// Does this error chain end in `ErrorKind::NotFound`?
+fn is_not_found(err: &anyhow::Error) -> bool {
+    err.chain().any(|cause| {
+        cause
+            .downcast_ref::<io::Error>()
+            .is_some_and(|err| err.kind() == io::ErrorKind::NotFound)
+    })
 }
 
 /// Delete least-recently-used entries until the cache fits in `max_bytes`.
@@ -242,6 +273,10 @@ fn touch_at(root: &Path, key: &str) -> Result<()> {
 pub fn sweep(max_bytes: u64) -> Result<u64> {
     sweep_at(&root(), max_bytes)
 }
+
+/// Partial entries are only transient during [`commit`]; anything this old was
+/// abandoned by a crashed or interrupted commit.
+const PARTIAL_MAX_AGE: Duration = Duration::from_secs(3600);
 
 fn sweep_at(root: &Path, max_bytes: u64) -> Result<u64> {
     struct Item {
@@ -258,21 +293,40 @@ fn sweep_at(root: &Path, max_bytes: u64) -> Result<u64> {
         }
     };
 
+    let now = SystemTime::now();
     let mut items = Vec::new();
     for child in children {
-        let child = child?;
-        if !child.file_type()?.is_dir() {
+        // One unreadable child must not abort the sweep.
+        let Ok(child) = child else {
+            continue;
+        };
+        let Ok(file_type) = child.file_type() else {
+            continue;
+        };
+        if !file_type.is_dir() {
             continue;
         }
+        let dir = child.path();
         if child
             .file_name()
             .to_string_lossy()
             .ends_with(PARTIAL_SUFFIX)
         {
+            // Not an entry, and never counted as freed space: it may belong to
+            // a commit that is still running. Only old ones are abandoned.
+            let stale = fs::metadata(&dir)
+                .and_then(|meta| meta.modified())
+                .ok()
+                .and_then(|modified| now.duration_since(modified).ok())
+                .is_some_and(|age| age > PARTIAL_MAX_AGE);
+            if stale {
+                let _ = fs::remove_dir_all(&dir);
+            }
             continue;
         }
-        let dir = child.path();
-        let size = dir_size(&dir)?;
+        let Some(size) = dir_size(&dir) else {
+            continue;
+        };
         // A missing manifest sorts as oldest so abandoned dirs go first.
         let used = fs::metadata(dir.join(MANIFEST))
             .and_then(|meta| meta.modified())
@@ -301,8 +355,8 @@ fn sweep_at(root: &Path, max_bytes: u64) -> Result<u64> {
                 freed += item.size;
             }
             Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                // Vanished before we got to it: we freed nothing.
                 total = total.saturating_sub(item.size);
-                freed += item.size;
             }
             // Best effort: an unremovable entry must not abort the sweep.
             Err(_) => {}
@@ -311,23 +365,34 @@ fn sweep_at(root: &Path, max_bytes: u64) -> Result<u64> {
     Ok(freed)
 }
 
-fn dir_size(dir: &Path) -> Result<u64> {
+/// Total size of the regular files under `dir`, skipping anything unreadable.
+/// `None` only when `dir` itself cannot be listed.
+fn dir_size(dir: &Path) -> Option<u64> {
     let mut total = 0u64;
     let mut stack = vec![dir.to_path_buf()];
     while let Some(path) = stack.pop() {
-        for entry in
-            fs::read_dir(&path).with_context(|| format!("failed to read {}", path.display()))?
-        {
-            let entry = entry?;
-            let file_type = entry.file_type()?;
+        let entries = match fs::read_dir(&path) {
+            Ok(entries) => entries,
+            Err(_) if path == dir => return None,
+            Err(_) => continue,
+        };
+        for entry in entries {
+            let Ok(entry) = entry else {
+                continue;
+            };
+            let Ok(file_type) = entry.file_type() else {
+                continue;
+            };
             if file_type.is_dir() {
                 stack.push(entry.path());
             } else if file_type.is_file() {
-                total += entry.metadata()?.len();
+                if let Ok(meta) = entry.metadata() {
+                    total += meta.len();
+                }
             }
         }
     }
-    Ok(total)
+    Some(total)
 }
 
 /// Remove the whole cache. Succeeds when it does not exist.
@@ -380,6 +445,230 @@ mod tests {
         let c = key(&f, "w=60").unwrap();
         assert_eq!(a, b);
         assert_ne!(a, c);
+        assert_eq!(a.len(), 64, "key must be 64 hex chars: {a:?}");
+        assert!(
+            a.chars()
+                .all(|ch| ch.is_ascii_hexdigit() && !ch.is_ascii_uppercase()),
+            "key must be lowercase hex: {a:?}"
+        );
+    }
+
+    #[test]
+    fn key_hashes_raw_path_bytes() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        // Same length, same bytes once lossily converted, different raw bytes.
+        let a = dir.path().join(OsStr::from_bytes(b"a\xff.bin"));
+        let b = dir.path().join(OsStr::from_bytes(b"a\xfe.bin"));
+        std::fs::write(&a, b"x").unwrap();
+        std::fs::write(&b, b"x").unwrap();
+        // Equal mtimes so only the path bytes can distinguish them.
+        let t = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        set_mtime(&a, t);
+        set_mtime(&b, t);
+
+        assert_ne!(key(&a, "").unwrap(), key(&b, "").unwrap());
+    }
+
+    /// Set a path's mtime without the deprecated `filetime` convenience API.
+    fn set_mtime(path: &std::path::Path, time: std::time::SystemTime) {
+        // `File::open` works for directories too; `futimens` needs no write fd.
+        let file = std::fs::File::open(path).unwrap();
+        file.set_times(std::fs::FileTimes::new().set_modified(time))
+            .unwrap();
+    }
+
+    /// Build a cache entry under `root` with one `frame_size`-byte frame.
+    fn make_entry(root: &std::path::Path, name: &str, frame_size: usize) {
+        let p = entry_dir_at(root, name);
+        std::fs::create_dir_all(p.join("frames")).unwrap();
+        std::fs::write(p.join("frames/000001.ansi"), vec![b'x'; frame_size]).unwrap();
+        std::fs::write(p.join("manifest.json"), b"{}").unwrap();
+    }
+
+    fn age_path(path: &std::path::Path, secs: u64) {
+        let t = std::time::SystemTime::now() - std::time::Duration::from_secs(secs);
+        set_mtime(path, t);
+    }
+
+    #[test]
+    fn sweep_never_deletes_a_single_oversized_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        make_entry(dir.path(), "huge", 4096);
+
+        let freed = sweep_at(dir.path(), 100).unwrap();
+
+        assert_eq!(freed, 0, "the only entry must survive even over the cap");
+        assert!(entry_dir_at(dir.path(), "huge").exists());
+    }
+
+    #[test]
+    fn sweep_ignores_partial_children() {
+        let dir = tempfile::tempdir().unwrap();
+        make_entry(dir.path(), "live", 4096);
+        let partial = dir.path().join(format!("dead{PARTIAL_SUFFIX}"));
+        std::fs::create_dir_all(partial.join("frames")).unwrap();
+        std::fs::write(partial.join("frames/000001.ansi"), vec![b'x'; 4096]).unwrap();
+
+        // Exactly the live entry's size: a counted partial would force an eviction.
+        let freed = sweep_at(dir.path(), 4098).unwrap();
+
+        assert_eq!(freed, 0, "partial bytes must not count toward the total");
+        assert!(entry_dir_at(dir.path(), "live").exists());
+        assert!(
+            partial.exists(),
+            "a fresh partial may belong to a live commit"
+        );
+    }
+
+    #[test]
+    fn sweep_removes_stale_partials_without_counting_them() {
+        let dir = tempfile::tempdir().unwrap();
+        make_entry(dir.path(), "live", 4096);
+        let stale = dir.path().join(format!("stale{PARTIAL_SUFFIX}"));
+        std::fs::create_dir_all(stale.join("frames")).unwrap();
+        std::fs::write(stale.join("frames/000001.ansi"), vec![b'x'; 4096]).unwrap();
+        age_path(&stale, 7200);
+
+        let freed = sweep_at(dir.path(), u64::MAX).unwrap();
+
+        assert_eq!(freed, 0, "partial cleanup is not freed cache space");
+        assert!(!stale.exists(), "abandoned partial must be removed");
+        assert!(entry_dir_at(dir.path(), "live").exists());
+    }
+
+    #[test]
+    fn sweep_evicts_missing_manifest_before_newer_valid_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        make_entry(dir.path(), "valid", 4096);
+        let orphan = entry_dir_at(dir.path(), "orphan");
+        std::fs::create_dir_all(orphan.join("frames")).unwrap();
+        std::fs::write(orphan.join("frames/000001.ansi"), vec![b'x'; 4096]).unwrap();
+        // No manifest: sorts as oldest regardless of mtime.
+        age_path(&orphan, 0);
+
+        // One entry must go; `orphan` is the only candidate.
+        let freed = sweep_at(dir.path(), 5000).unwrap();
+
+        assert_eq!(freed, 4096);
+        assert!(!orphan.exists(), "manifest-less dir goes first");
+        assert!(entry_dir_at(dir.path(), "valid").exists());
+    }
+
+    #[test]
+    fn sweep_ignores_plain_files_under_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let stray = dir.path().join("stray.txt");
+        std::fs::write(&stray, b"not an entry").unwrap();
+
+        let freed = sweep_at(dir.path(), 0).unwrap();
+
+        assert_eq!(freed, 0);
+        assert!(stray.exists(), "non-directory children are not entries");
+    }
+
+    #[test]
+    fn commit_moves_staging_on_the_same_filesystem() {
+        let cache_root = tempfile::tempdir().unwrap();
+        let staging_parent = tempfile::tempdir_in(cache_root.path()).unwrap();
+        let staging = staging_parent.path().join("stage");
+        std::fs::create_dir_all(staging.join("frames")).unwrap();
+        std::fs::write(staging.join("frames/000001.ansi"), b"frame-one").unwrap();
+        let manifest = fixture_manifest();
+
+        commit_at(cache_root.path(), "samefs", &staging, &manifest).unwrap();
+
+        assert!(!staging.exists(), "staging should be consumed");
+        assert_eq!(
+            std::fs::read(entry_dir_at(cache_root.path(), "samefs").join("frames/000001.ansi"))
+                .unwrap(),
+            b"frame-one"
+        );
+        assert!(
+            !entry_dir_at(cache_root.path(), "samefs.partial").exists(),
+            "the fast path must not leave a partial"
+        );
+        assert_eq!(
+            lookup_at(cache_root.path(), "samefs").unwrap(),
+            Some(manifest)
+        );
+    }
+
+    #[test]
+    fn commit_rejects_keys_that_escape_the_root() {
+        let cache_root = tempfile::tempdir().unwrap();
+        let staging = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(staging.path().join("frames")).unwrap();
+        std::fs::write(staging.path().join("frames/000001.ansi"), b"x").unwrap();
+        let manifest = fixture_manifest();
+
+        for key in ["", "..", "../escape", "a/b", "a\\b"] {
+            assert!(
+                commit_at(cache_root.path(), key, staging.path(), &manifest).is_err(),
+                "key {key:?} must be rejected"
+            );
+        }
+        assert!(
+            std::fs::read_dir(cache_root.path())
+                .unwrap()
+                .next()
+                .is_none(),
+            "nothing may be created for a bad key"
+        );
+    }
+
+    #[test]
+    fn touch_is_best_effort_and_refreshes_last_used() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // Missing entry and malformed key are both fine.
+        assert!(touch_at(dir.path(), "missing").is_ok());
+        assert!(touch_at(dir.path(), "..").is_ok());
+
+        make_entry(dir.path(), "entry", 4);
+        let manifest_path = entry_dir_at(dir.path(), "entry").join("manifest.json");
+        let before = fixture_manifest();
+        std::fs::write(&manifest_path, serde_json::to_vec(&before).unwrap()).unwrap();
+
+        touch_at(dir.path(), "entry").unwrap();
+
+        let after: Manifest =
+            serde_json::from_slice(&std::fs::read(&manifest_path).unwrap()).unwrap();
+        assert!(after.last_used_unix > before.last_used_unix);
+    }
+
+    #[test]
+    fn stale_schema_is_evicted_on_lookup() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = entry_dir_at(dir.path(), "oldschema");
+        std::fs::create_dir_all(dest.join("frames")).unwrap();
+        std::fs::write(dest.join("frames/000001.ansi"), b"x").unwrap();
+        let mut manifest = fixture_manifest();
+        manifest.schema = SCHEMA + 1;
+        std::fs::write(
+            dest.join("manifest.json"),
+            serde_json::to_vec(&manifest).unwrap(),
+        )
+        .unwrap();
+
+        assert_eq!(lookup_at(dir.path(), "oldschema").unwrap(), None);
+        assert!(!dest.exists(), "stale-schema entry must be evicted");
+    }
+
+    #[test]
+    fn lookup_ignores_directories_named_like_frames() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = entry_dir_at(dir.path(), "dirframe");
+        std::fs::create_dir_all(dest.join("frames/000001.ansi")).unwrap();
+        std::fs::write(
+            dest.join("manifest.json"),
+            serde_json::to_vec(&fixture_manifest()).unwrap(),
+        )
+        .unwrap();
+
+        assert_eq!(lookup_at(dir.path(), "dirframe").unwrap(), None);
     }
 
     // The brief pins `filetime` for setting mtimes in tests; its convenience
