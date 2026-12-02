@@ -474,8 +474,11 @@ git commit -m "feat: render media frames to cached ANSI"
 #[test]
 fn auto_width_is_deterministic_and_clamped() {
     assert_eq!(auto_width(200), 100);  // 160 rounded -> 100 cap
+    assert_eq!(auto_width(141), 100);  // 101 -> cap
+    assert_eq!(auto_width(120), 80);
     assert_eq!(auto_width(80), 40);
     assert_eq!(auto_width(50), 20);    // 10 -> floor
+    assert_eq!(auto_width(45), 20);
 }
 
 #[test]
@@ -484,9 +487,26 @@ fn should_quit_reads_the_injected_source() {
     assert!(!t.should_quit().unwrap());
     assert!(t.should_quit().unwrap());
 }
+
+#[test]
+fn should_quit_honours_the_signal_flag() {
+    let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mut t = Terminal::with_source_and_flag(Box::new(FakeKeys::new(vec![None])), flag.clone());
+    assert!(!t.should_quit().unwrap());
+    flag.store(true, std::sync::atomic::Ordering::SeqCst);
+    assert!(t.should_quit().unwrap());
+    assert!(t.interrupted());
+}
 ```
 
-`Terminal::with_source` is `#[cfg(test)]`-only and takes `Box<dyn KeySource>`; production `enter()` uses the crossterm source. `round_to_5` is `(n + 2) / 5 * 5`. Test-only helpers: `FakeKeys` implements `KeySource` and yields its `Vec<Option<Key>>` in order; `Key` is the crate's minimal event enum (`Char(char)`, `Esc`, `CtrlC`).
+`Terminal::with_source` is `#[cfg(test)]`-only and takes `Box<dyn KeySource>`; `with_source_and_flag` is the same plus an injected `Arc<AtomicBool>`. Production `enter()` uses the crossterm source and a fresh flag. `round_to_5` is `(n + 2) / 5 * 5`.
+
+```rust
+pub enum Key { Char(char), Esc, CtrlC }
+pub trait KeySource { fn poll(&mut self, timeout_ms: u64) -> anyhow::Result<Option<Key>>; }
+```
+
+Test-only `FakeKeys` implements `KeySource` and yields its `Vec<Option<Key>>` in order, returning `None` once exhausted.
 
 - [ ] **Step 2: Run and watch they fail**
 
@@ -495,12 +515,21 @@ Expected: FAIL — `auto_width` not found.
 
 - [ ] **Step 3: Implement**
 
-`enter()` runs `crossterm::terminal::enable_raw_mode()`, `Hide`, and installs a `signal_hook::flag::register(SIGINT, Arc<AtomicBool>)` (also SIGTERM). `should_quit` polls crossterm events with a 0 ms timeout and ORs the flag. `Drop` shows the cursor, disables raw mode, and runs `\e[J`. `interrupted()` returns the flag.
+`enter()`:
+1. Reject non-interactive use before touching the terminal: if `!std::io::stdout().is_terminal()`, return an error like `asciifetch needs an interactive terminal (stdout is not a tty)`. This also keeps the binary safe under redirection.
+2. Install the `signal_hook::flag::register` handlers for `SIGINT` and `SIGTERM` with one shared `Arc<AtomicBool>` (use the direct `signal-hook` 0.4 dependency; do not mix it with the 0.3 copy crossterm pulls in).
+3. `crossterm::terminal::enable_raw_mode()`, then write `Hide` and flush. If any step fails, undo whatever succeeded (disable raw mode, show the cursor) and return the error — never leak a half-entered state.
+
+`KeySource` for production polls crossterm events with a 0 ms timeout and maps `KeyCode::Char('c')` + `CONTROL` to `Key::CtrlC`, `Char(c)` to `Key::Char(c)`, `Esc` to `Key::Esc`. `should_quit` = signal flag OR a key event (any key exits). `interrupted()` returns only the signal flag. `compose_ready()` writes `\e[H\e[J` and flushes.
+
+`Drop` restores: show cursor, disable raw mode, `\e[J`, flush — each step best-effort so one failure cannot skip the rest. Track `raw`/`hidden` booleans so Drop is idempotent and safe after a partial `enter()`.
+
+`size()` returns `crossterm::terminal::size()` or `(80, 24)` when it fails. `auto_width(cols)` = `clamp(round_to_5(cols.saturating_sub(40)), 20, 100)`.
 
 - [ ] **Step 4: Run tests**
 
 Run: `cargo test term::`
-Expected: PASS (2 tests).
+Expected: PASS (3 tests).
 
 - [ ] **Step 5: Manual check of Review Focus 2**
 
