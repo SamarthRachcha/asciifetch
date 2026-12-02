@@ -705,10 +705,10 @@ fn native_args_pass_the_effective_rate() {
         source: "x".into(), converter: "1.13.1".into(), ffmpeg: "8".into(), last_used_unix: 0 };
     let a = args(Path::new("/cache/k"), &m, 1000, 0, &["--pipe".into(), "false".into()]);
     let s = a.join(" ");
-    assert!(s.contains("--ascii-anim /cache/k"));
-    assert!(s.contains("--ascii-anim-fps 20"));
+    assert!(s.contains("--logo-ascii-anim /cache/k"));
+    assert!(s.contains("--logo-ascii-anim-fps 20"));
     assert!(s.contains("--dynamic-interval 50"));
-    assert!(s.contains("--ascii-anim-info-interval 1000"));
+    assert!(s.contains("--logo-ascii-anim-info-interval 1000"));
     assert!(s.ends_with("--pipe false"));
 }
 
@@ -717,9 +717,9 @@ fn native_args_include_finite_loops_only_when_set() {
     let m = Manifest { schema: 1, frame_count: 3, fps: 10.0, cols: 40, rows: 0,
         source: "x".into(), converter: "c".into(), ffmpeg: "f".into(), last_used_unix: 0 };
     let s = args(Path::new("/k"), &m, 1000, 2, &[]).join(" ");
-    assert!(s.contains("--ascii-anim-loop 2"));
+    assert!(s.contains("--logo-ascii-anim-loop 2"));
     let s = args(Path::new("/k"), &m, 1000, 0, &[]).join(" ");
-    assert!(!s.contains("--ascii-anim-loop"));
+    assert!(!s.contains("--logo-ascii-anim-loop"));
 }
 
 #[test]
@@ -745,7 +745,7 @@ Expected: FAIL — `resolve` not found.
 
 `resolve` follows the Global Constraints order: an explicit `$ASCIIFETCH_FASTFETCH` is used as Native only when the path exists; then `fastfetch-anim` on PATH is Native; then `fastfetch` on PATH is Native **iff** `features(bin)` is true; else Compat with the resolved `fastfetch` (or the literal `fastfetch` when not found on PATH). `BackendChoice::Compat` skips all probes except `which("fastfetch")`. The production `features` closure runs `<bin> --list-features` and looks for a line exactly equal to `ascii-anim`; the production `which` walks `$PATH`.
 
-`native::args`: `--ascii-anim <dir>`, `--ascii-anim-fps <fps>` (same integer/3-decimal formatting as the renderer), `--dynamic-interval <max(16, round(1000/fps))>`, `--ascii-anim-info-interval <ms>`, `--ascii-anim-loop <n>` only when `n > 0`, then the passthrough args verbatim. For a still (`fps == 0`) emit **no** `--dynamic-interval` and no loop, so fastfetch prints one frame and exits.
+`native::args`: `--logo-ascii-anim <dir>`, `--logo-ascii-anim-fps <fps>` (same integer/3-decimal formatting as the renderer), `--dynamic-interval <max(16, round(1000/fps))>`, `--logo-ascii-anim-info-interval <ms>`, `--logo-ascii-anim-loop <n>` only when `n > 0`, then the passthrough args verbatim. For a still (`fps == 0`) emit **no** `--dynamic-interval` and no loop, so fastfetch prints one frame and exits.
 
 `supervise` polls `term.should_quit()` (or only `term.interrupted()` when `quit_on_key` is false) every 16 ms; on quit it kills the child, then waits and returns the status. It must reap the child on every path, including an error.
 
@@ -771,6 +771,8 @@ git commit -m "feat: backend resolution and native fastfetch renderer"
 
 ### Task 7: Fork — logo type, options, and the anim module
 
+**Verified against tag `2.72.0`**, not the `dev` tree the rest of this plan was drafted from. The shapes below are the tag's shapes; follow them even where earlier text differs.
+
 **Files:**
 - Modify: `vendor/fastfetch/src/options/logo.h`, `vendor/fastfetch/src/options/logo.c`
 - Create: `vendor/fastfetch/src/logo/anim/anim.h`, `vendor/fastfetch/src/logo/anim/anim.c`
@@ -782,12 +784,18 @@ git commit -m "feat: backend resolution and native fastfetch renderer"
   ```c
   typedef enum FFAsciiAnimTick { FF_ASCII_ANIM_IDLE = 0, FF_ASCII_ANIM_REDRAW, FF_ASCII_ANIM_DONE } FFAsciiAnimTick;
   typedef struct FFAsciiAnimFrame { uint32_t index; bool done; } FFAsciiAnimFrame;
-  FFAsciiAnimFrame ffAsciiAnimFrameAt(uint64_t elapsedMs, double fps, uint32_t count, uint32_t loops);
+
+  FFAsciiAnimFrame ffAsciiAnimFrameAt(double elapsedMs, double fps, uint32_t count, uint32_t loops);
   void ffAsciiAnimPrint(void);
   FFAsciiAnimTick ffAsciiAnimTick(void);
   ```
-  New option fields on `FFOptionsLogo`: `double animFps; uint32_t animLoops; uint32_t animInfoIntervalMs;`
-  New enum value: `FF_LOGO_TYPE_ASCII_ANIM`.
+- On `FFOptionsLogo`: add a nested `FFOptionsLogoAsciiAnim anim;` with `double fps; uint32_t loops; uint32_t infoIntervalMs;` — the same style as `FFOptionsLogoSpin`.
+- New enum value in `FFLogoType`: `FF_LOGO_TYPE_ASCII_ANIM`.
+- **Flag names are `--logo-…`**, because `ffOptionsParseLogoCommandLine` only sees keys matching the `logo` prefix. Do **not** introduce top-level `--ascii-anim*` keys; that would require touching the global parser in `src/fastfetch.c`.
+  - `--logo-ascii-anim <dir>` → sets `source` and `type`
+  - `--logo-ascii-anim-fps <float>`
+  - `--logo-ascii-anim-loop <uint>`
+  - `--logo-ascii-anim-info-interval <ms>`
 
 - [ ] **Step 1: Write the failing C test**
 
@@ -814,6 +822,8 @@ static void testFrameAt(void) {
     VERIFY(ffAsciiAnimFrameAt(99999, 10.0, 3, 0).done == false);
     // fps 0 is a still: frame 0 forever
     VERIFY(ffAsciiAnimFrameAt(5000, 0.0, 1, 0).index == 0);
+    // count 0 must not divide by zero
+    VERIFY(ffAsciiAnimFrameAt(100, 10.0, 0, 0).index == 0);
 }
 
 int main(void) {
@@ -825,32 +835,53 @@ int main(void) {
 
 - [ ] **Step 2: Add the CMake target and run it (expect a compile/link failure)**
 
-Add mirroring the spin target:
+Mirror the existing spin test target in `CMakeLists.txt` (it lives in the same `if` block as `fastfetch-test-spin`):
 
 ```cmake
-add_executable(fastfetch-test-anim tests/anim.c)
-target_link_libraries(fastfetch-test-anim PRIVATE libfastfetch)
+    add_executable(fastfetch-test-anim
+        tests/anim.c
+    )
+    target_link_libraries(fastfetch-test-anim
+        PRIVATE libfastfetch
+    )
 ```
 
-Run: `cmake -S vendor/fastfetch -B vendor/fastfetch/build -DCMAKE_BUILD_TYPE=Release && cmake --build vendor/fastfetch/build --target fastfetch-test-anim -j`
+Run: `cmake -S vendor/fastfetch -B vendor/fastfetch/build -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTS=ON && cmake --build vendor/fastfetch/build --target fastfetch-test-anim -j`
 Expected: FAIL — `logo/anim/anim.h` not found.
 
 - [ ] **Step 3: Implement the enum, options, and `ffAsciiAnimFrameAt`**
 
-First detach-proof the submodule: `git -C vendor/fastfetch switch -c asciifetch-impl` (tag checkout is detached; the patch task needs commits).
+First detach-proof the submodule: `git -C vendor/fastfetch switch -c asciifetch-impl` (the tag checkout is detached and the later patch needs commits).
 
-Add the enum value and `FF_LOGO_TYPE_ASCII_ANIM`; init defaults `animFps = 24.0`, `animLoops = 0`, `animInfoIntervalMs = 1000`. Parse in `ffOptionsParseLogoCommandLine`: `--ascii-anim <dir>` sets `source` and `type`; `--ascii-anim-fps`, `--ascii-anim-loop`, `--ascii-anim-info-interval` set their fields. Add `{"ascii-anim", FF_LOGO_TYPE_ASCII_ANIM}` to the `--logo-type` enum table.
+Add `FF_LOGO_TYPE_ASCII_ANIM` after `FF_LOGO_TYPE_SPIN`; init defaults `anim.fps = 24.0`, `anim.loops = 0`, `anim.infoIntervalMs = 1000`. In the `subKey` chain of `ffOptionsParseLogoCommandLine`, before the final `else { return false; }`:
 
-`ffAsciiAnimFrameAt` is a pure function: if `fps <= 0` or `count == 0` return `{0, false}`; `total = floor(elapsedMs * fps / 1000)`; `index = total % count`; `done = loops > 0 && total >= (uint64_t) count * loops`.
+```c
+} else if (ffStrEqualsIgnCase(subKey, "ascii-anim")) {
+    ffOptionParseString(key, value, &options->source);
+    options->type = FF_LOGO_TYPE_ASCII_ANIM;
+} else if (ffStrEqualsIgnCase(subKey, "ascii-anim-fps")) {
+    options->anim.fps = logoParseFloat(key, value, 0.0f, 240.0f);
+} else if (ffStrEqualsIgnCase(subKey, "ascii-anim-loop")) {
+    options->anim.loops = ffOptionParseUInt32(key, value);
+} else if (ffStrEqualsIgnCase(subKey, "ascii-anim-info-interval")) {
+    options->anim.infoIntervalMs = ffOptionParseUInt32(key, value);
+}
+```
+
+Add `{ "ascii-anim", FF_LOGO_TYPE_ASCII_ANIM }` to the `--logo-type` enum table next to `spin`.
+
+`ffAsciiAnimFrameAt` is pure: if `fps <= 0` or `count == 0` return `{0, false}`; `total = floor(elapsedMs * fps / 1000)`; `index = total % count`; `done = loops > 0 && total >= (uint64_t) count * loops`.
 
 - [ ] **Step 4: Run the test**
 
 Run: `cmake --build vendor/fastfetch/build --target fastfetch-test-anim -j && ./vendor/fastfetch/build/fastfetch-test-anim`
 Expected: `anim: ok`.
 
-- [ ] **Step 5: Implement `ffAsciiAnimPrint`**
+- [ ] **Step 5: Implement `ffAsciiAnimPrint` and dispatch it**
 
-Reads `<source>/manifest.json` with yyjson for `frame_count` and `fps` (cache them in a static), builds `<source>/frames/%06u.ansi`, reads the file, trims one trailing newline, and calls `ffLogoPrintChars(buf, false)`. Hook it into `ffLogoPrint` exactly like spin:
+`ffAsciiAnimPrint` reads `<source>/manifest.json` (yyjson is already linked), takes `frame_count`, and builds `<source>/frames/%06u.ansi` with the 1-based frame index. Read the file, trim **one** trailing newline, and call `ffLogoPrintChars(buf, false)` like spin does. Cache `frame_count` in a static keyed by the source path so a `--watch` run does not re-read the manifest every tick.
+
+Hook into `ffLogoPrint` exactly like spin:
 
 ```c
 if (options->type == FF_LOGO_TYPE_ASCII_ANIM) {
@@ -859,15 +890,15 @@ if (options->type == FF_LOGO_TYPE_ASCII_ANIM) {
 }
 ```
 
-Add `src/logo/anim/anim.c` to the `src/logo/` source list in `CMakeLists.txt`.
+Add `src/logo/anim/anim.c` to the `LIBFASTFETCH_SRC` list in `CMakeLists.txt` next to `src/logo/spin/spin.c`.
 
 - [ ] **Step 6: Build and smoke-test a still frame**
 
 ```bash
 cmake --build vendor/fastfetch/build -j
-./vendor/fastfetch/build/fastfetch --ascii-anim /tmp/animfixture
+./vendor/fastfetch/build/fastfetch --logo-type ascii-anim --logo-ascii-anim /tmp/animfixture
 ```
-(with `/tmp/animfixture` containing `manifest.json` and `frames/000001.ansi` copied from the spike)
+(with `/tmp/animfixture` containing `manifest.json` and `frames/000001.ansi` produced by the Rust renderer, or copied from the spike)
 Expected: the frame appears beside system info. If not, stop and report.
 
 - [ ] **Step 7: Commit**
@@ -895,18 +926,25 @@ git commit -m "feat(fastfetch): ascii-anim logo type"
 
 - [ ] **Step 1: Implement `ffAsciiAnimTick`**
 
-Static state: `startMs`, `lastDrawnIndex`, `printed`. On first call capture `startMs = ffTimeGetTick()`. Compute `ffAsciiAnimFrameAt(now - startMs, animFps, count, animLoops)`. Return `DONE` if `.done`; return `REDRAW` if `.index != lastDrawnIndex` (and update it); else `IDLE`.
+Static state: `startMs`, `lastDrawnIndex`, `printed`, and a `bool started`. On first call set `startMs = ffTimeGetTick()` (declared `static inline` in `common/time.h`, milliseconds). Compute `ffAsciiAnimFrameAt(now - startMs, instance.config.logo.anim.fps, count, loops)` where `count` comes from the same cached manifest read as `ffAsciiAnimPrint`. Return `DONE` on `.done`; `REDRAW` when `.index != lastDrawnIndex` (store it); else `IDLE`.
 
 - [ ] **Step 2: Wire the dynamic loop**
 
-Replace the spin-only tail with:
+In `run()` (`src/fastfetch.c`) the tail of the `instance.state.dynamicInterval > 0` branch is currently:
+
+```c
+if (ffSpinTick()) {
+    ffLogoPrint();
+}
+```
+
+Replace with:
 
 ```c
 FFAsciiAnimTick anim = ffAsciiAnimTick();
 if (anim == FF_ASCII_ANIM_DONE) {
     ffLogoPrintRemaining();
-    fputs("\e[J", stdout);
-    fflush(stdout);
+    ffFinish();
     exit(0);
 }
 if (anim == FF_ASCII_ANIM_REDRAW || ffSpinTick()) {
@@ -914,19 +952,24 @@ if (anim == FF_ASCII_ANIM_REDRAW || ffSpinTick()) {
 }
 ```
 
-Gate the hardware re-detection:
+Gate the hardware re-detection above it so a 30 fps animation does not re-probe hardware every frame:
 
 ```c
+static double lastInfoMs = 0;
+const double nowMs = ffTimeGetTick();
 if (instance.config.logo.type != FF_LOGO_TYPE_ASCII_ANIM ||
-    ffTimeGetTick() - lastInfoMs >= instance.config.logo.animInfoIntervalMs) {
+    nowMs - lastInfoMs >= instance.config.logo.anim.infoIntervalMs)
+{
     ffCacheInvalidateAll();
-    lastInfoMs = ffTimeGetTick();
+    lastInfoMs = nowMs;
 }
 ```
 
+(`lastInfoMs` can be a file-static in `fastfetch.c`; keep the existing `ffCacheInvalidateAll()` for every other logo type.)
+
 - [ ] **Step 3: Append the feature string**
 
-In `ffListFeatures` (`src/common/impl/init.c`) add `"ascii-anim\n"` unconditionally.
+In `ffListFeatures` (`src/common/impl/init.c`) add `"ascii-anim\n"` unconditionally at the end of the `fputs` block.
 
 - [ ] **Step 4: Build and verify the probe**
 
@@ -941,8 +984,10 @@ Expected: prints `ascii-anim`.
 Create a 3-frame fixture and run:
 
 ```bash
-timeout 10 ./vendor/fastfetch/build/fastfetch --ascii-anim /tmp/animfixture \
-  --ascii-anim-fps 10 --ascii-anim-loop 1 --dynamic-interval 20 --pipe false
+timeout 10 ./vendor/fastfetch/build/fastfetch \
+  --logo-type ascii-anim --logo-ascii-anim /tmp/animfixture \
+  --logo-ascii-anim-fps 10 --logo-ascii-anim-loop 1 \
+  --dynamic-interval 20 --pipe false
 echo "exit=$?"
 ```
 Expected: plays once, prints `exit=0`, terminal not left broken.
