@@ -1,0 +1,109 @@
+//! ANSI-aware text measurement and padding.
+//!
+//! This module never rewrites or strips colour: it only measures what a
+//! terminal would actually draw and appends padding spaces.
+
+use unicode_width::UnicodeWidthStr;
+
+/// Number of terminal cells `s` occupies.
+///
+/// CSI sequences (`ESC [ ... final`) are skipped, as are other escape
+/// sequences (OSC, DCS, two-byte escapes). A lone trailing `ESC` counts as
+/// nothing rather than panicking.
+pub fn visible_width(s: &str) -> usize {
+    let mut visible = String::with_capacity(s.len());
+    let mut chars = s.chars();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' {
+            skip_escape(&mut chars);
+        } else {
+            visible.push(c);
+        }
+    }
+    visible.width()
+}
+
+/// Consume one escape sequence after its `ESC` has been read.
+fn skip_escape(chars: &mut std::str::Chars<'_>) {
+    match chars.next() {
+        None => {}
+        // CSI: parameter/intermediate bytes, then a final byte 0x40..=0x7e.
+        Some('[') => {
+            for c in chars.by_ref() {
+                if ('\u{40}'..='\u{7e}').contains(&c) {
+                    break;
+                }
+            }
+        }
+        // OSC and other string sequences: terminated by BEL or ST (`ESC \`).
+        Some(']') | Some('P') | Some('X') | Some('^') | Some('_') => {
+            while let Some(c) = chars.next() {
+                if c == '\x07' {
+                    break;
+                }
+                if c == '\x1b' {
+                    // Swallow the `\` of ST if present; a lone ESC ends the scan.
+                    if chars.next() != Some('\\') {
+                        break;
+                    }
+                    break;
+                }
+            }
+        }
+        // Charset designators: ESC ( B, ESC ) 0, and friends take one more byte.
+        Some('(') | Some(')') | Some('*') | Some('+') | Some('#') | Some('%') => {
+            chars.next();
+        }
+        // Two-byte escape (e.g. ESC =): already consumed.
+        Some(_) => {}
+    }
+}
+
+/// Pad `s` on the right with spaces until it is `width` cells wide.
+///
+/// Strings that are already at least `width` cells wide are returned unchanged.
+pub fn pad_right(s: &str, width: usize) -> String {
+    let w = visible_width(s);
+    if w >= width {
+        return s.to_string();
+    }
+    let mut out = String::with_capacity(s.len() + (width - w));
+    out.push_str(s);
+    out.extend(std::iter::repeat_n(' ', width - w));
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sgr_escapes_and_wide_chars_do_not_count() {
+        assert_eq!(visible_width("\x1b[38;2;1;2;3mab\x1b[0m"), 2);
+        assert_eq!(visible_width("a漢b"), 4); // 1 + 2 (漢) + 1 cells
+    }
+
+    #[test]
+    fn padding_measures_visible_width() {
+        let s = pad_right("\x1b[31mx\x1b[0m", 3);
+        assert_eq!(visible_width(&s), 3);
+    }
+
+    #[test]
+    fn no_color_terminal_still_composes() {
+        assert_eq!(visible_width("\x1b[0mplain"), 5);
+    }
+
+    #[test]
+    fn lone_escapes_and_string_sequences_do_not_panic() {
+        assert_eq!(visible_width("ab\x1b"), 2);
+        assert_eq!(visible_width("\x1b]0;title\x07ab"), 2);
+        assert_eq!(visible_width("\x1b]0;title\x1b\\ab"), 2);
+        assert_eq!(visible_width("\x1b(Bab"), 2);
+    }
+
+    #[test]
+    fn padding_never_truncates() {
+        assert_eq!(pad_right("abcd", 2), "abcd");
+    }
+}

@@ -1,3 +1,5 @@
+mod ansi;
+mod backend;
 mod cache;
 mod manifest;
 mod probe;

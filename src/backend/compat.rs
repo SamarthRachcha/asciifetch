@@ -1,0 +1,93 @@
+//! Compatibility backend: compose rendered art beside stock fastfetch info.
+
+use std::path::Path;
+use std::process::Command;
+
+use crate::ansi::pad_right;
+
+/// Compose art and info side by side.
+///
+/// The result has `max(art.len(), info.len())` lines. Every art line is padded
+/// to the widest art line (so ragged art stays aligned), followed by `gap`
+/// spaces and the matching info line. Info lines are never truncated.
+pub fn compose(art: &[String], info: &[String], gap: usize) -> Vec<String> {
+    let art_width = art
+        .iter()
+        .map(|line| crate::ansi::visible_width(line))
+        .max()
+        .unwrap_or(0);
+    let separator = " ".repeat(gap);
+    let len = art.len().max(info.len());
+    let mut out = Vec::with_capacity(len);
+    for i in 0..len {
+        let mut line = pad_right(art.get(i).map(String::as_str).unwrap_or(""), art_width);
+        line.push_str(&separator);
+        line.push_str(info.get(i).map(String::as_str).unwrap_or(""));
+        out.push(line);
+    }
+    out
+}
+
+/// Build the stock-fastfetch command that prints info only.
+///
+/// fastfetch drops colour when stdout is not a tty; `--pipe false` keeps it,
+/// so it is only added when the caller wants colour.
+pub fn info_command(fastfetch: &Path, color: bool) -> Command {
+    let mut cmd = Command::new(fastfetch);
+    cmd.arg("-l").arg("none");
+    if color {
+        cmd.arg("--pipe").arg("false");
+    }
+    cmd
+}
+
+/// Whether colour may be emitted, per `NO_COLOR` and `TERM=dumb`.
+pub fn color_enabled() -> bool {
+    let no_color = std::env::var_os("NO_COLOR").is_some();
+    let term_dumb = std::env::var_os("TERM").is_some_and(|t| t == "dumb");
+    color_enabled_for(no_color, term_dumb)
+}
+
+fn color_enabled_for(no_color: bool, term_dumb: bool) -> bool {
+    !no_color && !term_dumb
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compose_pads_the_shorter_side() {
+        let art = vec!["AA".into(), "BB".into()];
+        let info = vec!["i1".into(), "i2".into(), "i3".into()];
+        let out = compose(&art, &info, 2);
+        assert_eq!(out.len(), 3);
+        assert!(out[2].starts_with("    "));
+        assert!(out[0].ends_with("i1"));
+    }
+
+    #[test]
+    fn ragged_art_is_padded_to_one_column_width() {
+        let art = vec!["AA".into(), "B".into()];
+        let info = vec!["x".into(), "y".into()];
+        let out = compose(&art, &info, 2);
+        assert_eq!(out[1], "B   y"); // "B" -> 2 cells, then 2-cell gap
+    }
+
+    #[test]
+    fn info_command_forces_colour_only_when_asked() {
+        let ff = std::path::Path::new("/usr/bin/fastfetch");
+        let colour = info_command(ff, true);
+        assert!(colour.get_args().any(|a| a == "--pipe"));
+        let plain = info_command(ff, false);
+        assert!(!plain.get_args().any(|a| a == "--pipe"));
+    }
+
+    #[test]
+    fn colour_is_enabled_unless_the_environment_opts_out() {
+        assert!(color_enabled_for(false, false));
+        assert!(!color_enabled_for(true, false));
+        assert!(!color_enabled_for(false, true));
+        assert!(!color_enabled_for(true, true));
+    }
+}

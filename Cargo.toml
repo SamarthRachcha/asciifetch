@@ -15,6 +15,7 @@ serde_json = "1.0.154"
 signal-hook = "0.4.6"
 tempfile = "3.27.0"
 thiserror = "2.0.21"
+unicode-width = "0.2.3"
 
 [dev-dependencies]
 filetime = "0.2.30"
