@@ -559,7 +559,8 @@ git commit -m "feat: terminal supervisor with raw mode and key handling"
   pub fn pad_right(s: &str, width: usize) -> String
   // backend/compat.rs
   pub fn compose(art: &[String], info: &[String], gap: usize) -> Vec<String>
-  pub fn info_command(fastfetch: &std::path::Path) -> std::process::Command
+  pub fn info_command(fastfetch: &std::path::Path, color: bool) -> std::process::Command
+  pub fn color_enabled() -> bool
   ```
 
 - [ ] **Step 1: Write the failing tests**
@@ -588,9 +589,25 @@ fn compose_pads_the_shorter_side() {
 }
 
 #[test]
+fn ragged_art_is_padded_to_one_column_width() {
+    let art = vec!["AA".into(), "B".into()];
+    let info = vec!["x".into(), "y".into()];
+    let out = compose(&art, &info, 2);
+    assert_eq!(out[1], "B   y"); // "B" -> 2 cells, then 2-cell gap
+}
+
+#[test]
 fn no_color_terminal_still_composes() {
-    // Review Focus 4
     assert_eq!(visible_width("\x1b[0mplain"), 5);
+}
+
+#[test]
+fn info_command_forces_colour_only_when_asked() {
+    let ff = std::path::Path::new("/usr/bin/fastfetch");
+    let colour = info_command(ff, true);
+    assert!(colour.get_args().any(|a| a == "--pipe"));
+    let plain = info_command(ff, false);
+    assert!(!plain.get_args().any(|a| a == "--pipe"));
 }
 ```
 
@@ -601,12 +618,20 @@ Expected: FAIL — `visible_width` not found.
 
 - [ ] **Step 3: Implement**
 
-`visible_width` skips CSI sequences (`ESC [ ... final byte 0x40..=0x7e`) and counts East-Asian wide/emoji as 2 using `unicode-width` (`cargo add unicode-width`). `pad_right` appends spaces until the visible width matches. `compose` clamps both columns to the shorter length, padding with blanks, and inserts `gap` spaces between art and info. `info_command` is `fastfetch -l none --pipe false` if `NO_COLOR` is set, else `fastfetch -l none`; capture stdout.
+`visible_width` walks the string: it skips CSI sequences (`ESC [ ... final byte 0x40..=0x7e`) and counts the rest with `unicode-width` (`cargo add unicode-width`), so CJK and emoji occupy 2 cells. Other escape sequences are skipped conservatively rather than counted as glyphs.
+
+`pad_right` appends spaces until `visible_width` reaches the target; a string already wider is returned unchanged.
+
+`compose` produces `max(art.len(), info.len())` lines. The art column width is the **maximum** visible width across all art lines (not per line), so ragged art stays aligned; each art line is `pad_right`-ed to that width, then `gap` spaces, then the info line (missing lines are empty). No trailing truncation of info.
+
+`info_command` builds `fastfetch -l none`, and when `color` is true appends `--pipe false`: fastfetch disables colour when stdout is a pipe, and `--pipe false` is the documented way to keep it, which is what makes compat-mode info match colour art. `color_enabled()` returns `false` when `NO_COLOR` is set or `TERM=dumb`, else true. Verified locally: `--pipe false` emits SGR even when piped, `NO_COLOR` alone does **not** override it, so the flag must be omitted rather than relying on env.
+
+Capture stdout; split into lines and drop the trailing empty line.
 
 - [ ] **Step 4: Run tests**
 
 Run: `cargo test ansi:: compat::`
-Expected: PASS (4 tests).
+Expected: PASS (6 tests).
 
 - [ ] **Step 5: Commit**
 
