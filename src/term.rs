@@ -16,11 +16,16 @@ use crossterm::terminal;
 use crossterm::{cursor, execute};
 
 /// The minimal set of key events the supervisor cares about.
+///
+/// `Other` is the catch-all for every key that is neither a character, `Esc`
+/// nor Ctrl-C (Enter, Tab, Backspace, arrows, function keys, ...), so "any key
+/// quits" holds for the whole keyboard.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Key {
     Char(char),
     Esc,
     CtrlC,
+    Other,
 }
 
 /// A non-blocking source of key events.
@@ -39,21 +44,26 @@ impl KeySource for CrosstermKeys {
         }
 
         let key = match event::read()? {
-            Event::Key(key) if key.is_press() => match (key.code, key.modifiers) {
-                // Raw mode turns Ctrl-C into a byte rather than a signal, so map it
-                // before the generic character arm.
-                (KeyCode::Char('c'), modifiers) if modifiers.contains(KeyModifiers::CONTROL) => {
-                    Some(Key::CtrlC)
-                }
-                (KeyCode::Char(c), _) => Some(Key::Char(c)),
-                (KeyCode::Esc, _) => Some(Key::Esc),
-                _ => None,
-            },
+            Event::Key(key) if key.is_press() => map_key(key.code, key.modifiers),
             // Resize, mouse, focus, paste and key releases are ignored.
             _ => None,
         };
 
         Ok(key)
+    }
+}
+
+/// Map a crossterm key press to the supervisor's view of the keyboard.
+///
+/// Raw mode turns Ctrl-C into a byte rather than a signal, so it is matched
+/// before the generic character arm. Everything that is not a character or
+/// `Esc` becomes `Key::Other`.
+fn map_key(code: KeyCode, modifiers: KeyModifiers) -> Option<Key> {
+    match (code, modifiers) {
+        (KeyCode::Char('c'), mods) if mods.contains(KeyModifiers::CONTROL) => Some(Key::CtrlC),
+        (KeyCode::Char(c), _) => Some(Key::Char(c)),
+        (KeyCode::Esc, _) => Some(Key::Esc),
+        _ => Some(Key::Other),
     }
 }
 
@@ -69,6 +79,10 @@ pub struct Terminal {
 impl Terminal {
     /// Enter the supervised terminal state: reject non-tty stdout, install
     /// SIGINT/SIGTERM handlers, enable raw mode, and hide the cursor.
+    ///
+    /// The signal handlers are intentionally never unregistered: the signal-hook
+    /// registry cannot restore default dispositions, so `restore`/`Drop` leave
+    /// them installed. The process should exit promptly after the guard drops.
     pub fn enter() -> anyhow::Result<Terminal> {
         if !io::stdout().is_terminal() {
             anyhow::bail!("asciifetch needs an interactive terminal (stdout is not a tty)");
@@ -111,7 +125,12 @@ impl Terminal {
         Ok(self.keys.poll(0)?.is_some())
     }
 
-    /// True only when SIGINT/SIGTERM arrived (used to choose exit code 130).
+    /// True only when a real SIGINT/SIGTERM arrived (used to choose exit code 130).
+    ///
+    /// Raw mode clears `ISIG`, so a terminal Ctrl-C arrives as `Key::CtrlC` and
+    /// is an ordinary quit (exit 0), not an interrupt. A real `SIGINT` or
+    /// `SIGTERM` sets this flag; both map to exit code 130 because the shared
+    /// flag cannot tell the two signals apart.
     pub fn interrupted(&self) -> bool {
         self.interrupted.load(Ordering::SeqCst)
     }
@@ -171,10 +190,27 @@ impl Terminal {
     }
 }
 
+/// Shared view of the last timeout passed to `FakeKeys`, usable after boxing.
+#[cfg(test)]
+#[derive(Clone)]
+pub struct TimeoutProbe(std::sync::Arc<std::sync::atomic::AtomicU64>);
+
+#[cfg(test)]
+impl TimeoutProbe {
+    /// The last recorded `timeout_ms`, or `None` when never polled.
+    pub fn last_timeout_ms(&self) -> Option<u64> {
+        match self.0.load(std::sync::atomic::Ordering::SeqCst) {
+            u64::MAX => None,
+            ms => Some(ms),
+        }
+    }
+}
+
 /// Test key source: yields its entries in order, then `None` forever.
 #[cfg(test)]
 pub struct FakeKeys {
     keys: std::vec::IntoIter<Option<Key>>,
+    last_timeout_ms: TimeoutProbe,
 }
 
 #[cfg(test)]
@@ -182,13 +218,25 @@ impl FakeKeys {
     pub fn new(keys: Vec<Option<Key>>) -> FakeKeys {
         FakeKeys {
             keys: keys.into_iter(),
+            last_timeout_ms: TimeoutProbe(std::sync::Arc::new(std::sync::atomic::AtomicU64::new(
+                u64::MAX,
+            ))),
         }
+    }
+
+    /// Cloneable probe for the last `timeout_ms`, readable after the source is
+    /// moved into a `Terminal`.
+    pub fn timeout_probe(&self) -> TimeoutProbe {
+        self.last_timeout_ms.clone()
     }
 }
 
 #[cfg(test)]
 impl KeySource for FakeKeys {
-    fn poll(&mut self, _timeout_ms: u64) -> anyhow::Result<Option<Key>> {
+    fn poll(&mut self, timeout_ms: u64) -> anyhow::Result<Option<Key>> {
+        self.last_timeout_ms
+            .0
+            .store(timeout_ms, std::sync::atomic::Ordering::SeqCst);
         Ok(self.keys.next().flatten())
     }
 }
@@ -213,14 +261,68 @@ mod tests {
         assert_eq!(auto_width(80), 40);
         assert_eq!(auto_width(50), 20); // 10 -> floor
         assert_eq!(auto_width(45), 20);
+        assert_eq!(auto_width(65535), 100); // saturates to the cap
     }
 
     #[test]
     fn should_quit_reads_the_injected_source() {
-        let mut t =
-            Terminal::with_source(Box::new(FakeKeys::new(vec![None, Some(Key::Char('q'))])));
+        let fake = FakeKeys::new(vec![None, Some(Key::Char('q'))]);
+        let probe = fake.timeout_probe();
+        let mut t = Terminal::with_source(Box::new(fake));
         assert!(!t.should_quit().unwrap());
         assert!(t.should_quit().unwrap());
+        assert!(!t.interrupted());
+        assert_eq!(probe.last_timeout_ms(), Some(0));
+    }
+
+    #[test]
+    fn other_keys_quit() {
+        let mut t = Terminal::with_source(Box::new(FakeKeys::new(vec![None, Some(Key::Other)])));
+        assert!(!t.should_quit().unwrap());
+        assert!(t.should_quit().unwrap());
+        assert!(!t.interrupted());
+    }
+
+    #[test]
+    fn map_key_maps_the_whole_keyboard() {
+        assert_eq!(
+            map_key(KeyCode::Char('c'), KeyModifiers::CONTROL),
+            Some(Key::CtrlC)
+        );
+        assert_eq!(
+            map_key(KeyCode::Char('c'), KeyModifiers::NONE),
+            Some(Key::Char('c'))
+        );
+        assert_eq!(
+            map_key(KeyCode::Char('q'), KeyModifiers::NONE),
+            Some(Key::Char('q'))
+        );
+        assert_eq!(map_key(KeyCode::Esc, KeyModifiers::NONE), Some(Key::Esc));
+
+        let others = [
+            KeyCode::Enter,
+            KeyCode::Tab,
+            KeyCode::Backspace,
+            KeyCode::Delete,
+            KeyCode::Insert,
+            KeyCode::Home,
+            KeyCode::End,
+            KeyCode::PageUp,
+            KeyCode::PageDown,
+            KeyCode::Up,
+            KeyCode::Down,
+            KeyCode::Left,
+            KeyCode::Right,
+            KeyCode::F(5),
+            KeyCode::Null,
+        ];
+        for code in others {
+            assert_eq!(
+                map_key(code, KeyModifiers::NONE),
+                Some(Key::Other),
+                "{code:?}"
+            );
+        }
     }
 
     #[test]

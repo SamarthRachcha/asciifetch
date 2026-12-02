@@ -54,6 +54,9 @@ fn skip_escape(chars: &mut std::str::Chars<'_>) {
         Some('(') | Some(')') | Some('*') | Some('+') | Some('#') | Some('%') => {
             chars.next();
         }
+        // A bare ST (`ESC \`) outside a string sequence draws nothing: consume
+        // the `\` rather than leaving it to be counted as one cell.
+        Some('\\') => {}
         // Two-byte escape (e.g. ESC =): already consumed.
         Some(_) => {}
     }
@@ -100,6 +103,13 @@ mod tests {
         assert_eq!(visible_width("\x1b]0;title\x07ab"), 2);
         assert_eq!(visible_width("\x1b]0;title\x1b\\ab"), 2);
         assert_eq!(visible_width("\x1b(Bab"), 2);
+    }
+
+    #[test]
+    fn csi_boundaries_and_bare_st_measure_zero() {
+        assert_eq!(visible_width("\x1b[12"), 0); // truncated CSI
+        assert_eq!(visible_width("\x1b[1@AB"), 2); // 0x40 terminates the CSI
+        assert_eq!(visible_width("\x1b\\"), 0); // bare ST
     }
 
     #[test]

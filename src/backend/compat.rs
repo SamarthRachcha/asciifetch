@@ -3,7 +3,7 @@
 use std::path::Path;
 use std::process::Command;
 
-use crate::ansi::pad_right;
+use crate::ansi::{pad_right, visible_width};
 
 /// Compose art and info side by side.
 ///
@@ -13,7 +13,7 @@ use crate::ansi::pad_right;
 pub fn compose(art: &[String], info: &[String], gap: usize) -> Vec<String> {
     let art_width = art
         .iter()
-        .map(|line| crate::ansi::visible_width(line))
+        .map(|line| visible_width(line))
         .max()
         .unwrap_or(0);
     let separator = " ".repeat(gap);
@@ -77,10 +77,15 @@ mod tests {
     #[test]
     fn info_command_forces_colour_only_when_asked() {
         let ff = std::path::Path::new("/usr/bin/fastfetch");
+        let args = |cmd: &Command| -> Vec<String> {
+            cmd.get_args()
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect()
+        };
         let colour = info_command(ff, true);
-        assert!(colour.get_args().any(|a| a == "--pipe"));
+        assert_eq!(args(&colour), ["-l", "none", "--pipe", "false"]);
         let plain = info_command(ff, false);
-        assert!(!plain.get_args().any(|a| a == "--pipe"));
+        assert_eq!(args(&plain), ["-l", "none"]);
     }
 
     #[test]
