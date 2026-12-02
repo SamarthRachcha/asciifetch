@@ -502,11 +502,21 @@ fn should_quit_honours_the_signal_flag() {
 `Terminal::with_source` is `#[cfg(test)]`-only and takes `Box<dyn KeySource>`; `with_source_and_flag` is the same plus an injected `Arc<AtomicBool>`. Production `enter()` uses the crossterm source and a fresh flag. `round_to_5` is `(n + 2) / 5 * 5`.
 
 ```rust
-pub enum Key { Char(char), Esc, CtrlC }
+pub enum Key { Char(char), Esc, CtrlC, Other }
 pub trait KeySource { fn poll(&mut self, timeout_ms: u64) -> anyhow::Result<Option<Key>>; }
 ```
 
-Test-only `FakeKeys` implements `KeySource` and yields its `Vec<Option<Key>>` in order, returning `None` once exhausted.
+`Key::Other` covers every non-character key (Enter, Tab, Backspace, arrows, Home/End, PgUp/PgDn, F-keys). Without it, "any key exits" is false for half a keyboard.
+
+Test-only `FakeKeys` implements `KeySource` and yields its `Vec<Option<Key>>` in order, returning `None` once exhausted; it records the last `timeout_ms` so a test can assert `should_quit` polls with 0.
+
+The production mapping is a pure function so it can be tested without a tty:
+
+```rust
+fn map_key(code: KeyCode, mods: KeyModifiers) -> Option<Key>
+```
+
+Ctrl-C (`Char('c')` + `CONTROL`) is matched before the generic char arm; `Esc`, then any other `KeyCode` → `Key::Other`.
 
 - [ ] **Step 2: Run and watch they fail**
 
@@ -520,7 +530,11 @@ Expected: FAIL — `auto_width` not found.
 2. Install the `signal_hook::flag::register` handlers for `SIGINT` and `SIGTERM` with one shared `Arc<AtomicBool>` (use the direct `signal-hook` 0.4 dependency; do not mix it with the 0.3 copy crossterm pulls in).
 3. `crossterm::terminal::enable_raw_mode()`, then write `Hide` and flush. If any step fails, undo whatever succeeded (disable raw mode, show the cursor) and return the error — never leak a half-entered state.
 
-`KeySource` for production polls crossterm events with a 0 ms timeout and maps `KeyCode::Char('c')` + `CONTROL` to `Key::CtrlC`, `Char(c)` to `Key::Char(c)`, `Esc` to `Key::Esc`. `should_quit` = signal flag OR a key event (any key exits). `interrupted()` returns only the signal flag. `compose_ready()` writes `\e[H\e[J` and flushes.
+`KeySource` for production polls crossterm events with a 0 ms timeout and maps via `map_key`. `should_quit` = signal flag OR a key event (any key exits). `interrupted()` returns only the signal flag. `compose_ready()` writes `\e[H\e[J` and flushes.
+
+**Exit codes (controller ruling).** Because raw mode clears `ISIG`, Ctrl-C arrives as `Key::CtrlC` and is a *normal quit* → exit 0. `interrupted()` is true only for a real `SIGINT`/`SIGTERM`, which both map to exit **130** (the shared flag cannot distinguish them; 143 for SIGTERM is not worth a second flag). Document this on `interrupted()`.
+
+**Signal handlers are deliberately not unregistered.** `signal-hook-registry` cannot restore default dispositions, so `restore()` leaves them installed; the process must exit promptly after the guard drops. Say so in `enter()`'s doc comment rather than pretending the rollback is complete.
 
 `Drop` restores: show cursor, disable raw mode, `\e[J`, flush — each step best-effort so one failure cannot skip the rest. Track `raw`/`hidden` booleans so Drop is idempotent and safe after a partial `enter()`.
 
@@ -529,7 +543,7 @@ Expected: FAIL — `auto_width` not found.
 - [ ] **Step 4: Run tests**
 
 Run: `cargo test term::`
-Expected: PASS (3 tests).
+Expected: PASS (7 tests): `auto_width_is_deterministic_and_clamped` (include `auto_width(65535) == 100`), `should_quit_reads_the_injected_source` (also assert `!t.interrupted()` and that the last poll used `timeout_ms == 0`), `should_quit_honours_the_signal_flag`, `other_keys_quit`, `map_key_maps_the_whole_keyboard`, `map_key_prefers_ctrl_c`, `compose_ready_orders_home_then_clear` if the writer is injectable (otherwise skip that last one and say so).
 
 - [ ] **Step 5: Manual check of Review Focus 2**
 
@@ -631,7 +645,7 @@ Capture stdout; split into lines and drop the trailing empty line.
 - [ ] **Step 4: Run tests**
 
 Run: `cargo test ansi:: compat::`
-Expected: PASS (6 tests).
+Expected: PASS (8 tests): the six above plus `csi_boundary_terminates_on_at_sign` (`visible_width("\x1b[1@AB") == 2`, truncated `"\x1b[12"` → 0) and exact-argv assertions in `info_command_forces_colour_only_when_asked` (`["-l", "none", "--pipe", "false"]` vs `["-l", "none"]`). A bare `ESC \\` (ST) must measure 0, not 1.
 
 - [ ] **Step 5: Commit**
 
