@@ -1097,9 +1097,15 @@ pub struct Args {
 
 `run`: validate the path exists → `probe` → `Terminal::enter()` (before any rendering, so the cleanup guard covers the whole run) → derive width (`args.width` or `auto_width(term.size().0)`) and fps (`args.fps` or `min(media.fps, 30.0)`; stills get `0.0` and `loops = 1`) → `cache::lookup`; on a miss `render_into` into a tempdir, `cache::commit`, then `cache::sweep` → `backend::resolve` → build `RunOpts` from `Args` → `Backend::run(&cache::entry_dir(key), &manifest, &run_opts, &mut term)`.
 
-Flag behaviour: `--no-cache` renders into a tempdir that is deleted on exit; `--clear-cache` clears the cache and continues; `--no-key-exit` makes `should_quit` ignore key events (SIGINT still exits 130); `--no-fetch` runs the renderer with `-l none` and no info column; `--fastfetch-args` is split on whitespace and appended last.
+**Rulings (controller):**
 
-Map exit codes: `Ok`/keypress ⇒ 0, interrupted ⇒ 130, `Err` ⇒ print one line to stderr, `1`.
+- **Uniform tty guard.** `Terminal::enter()` runs for stills too, before rendering. `asciifetch img.png > out.txt` therefore fails with the non-tty message; piping is not a v1 feature. This keeps one code path and one cleanup guard.
+- **`--no-fetch` selects Compat.** The native backend cannot suppress fastfetch's own info column, so `--no-fetch` forces `BackendChoice::Compat` (art only, no info capture). Document this in `--help`.
+- **Final frame persists after native animated playback.** fastfetch's `--dynamic-interval` loop uses the alternate screen buffer, so its exit erases the art. In `Backend::run`'s Native arm, after `supervise` returns `Some(status)` (natural exit — finite `--loop`, or fastfetch ending) and `manifest.fps > 0.0`, reprint the last frame (`frames/<frame_count>.ansi`) beside freshly captured info with `compat::compose(..., 2)` and `write_lines` — **without** `compose_ready()` (do not home/clear the restored screen). Do not reprint after `None` (keypress/Ctrl-C quit). Stills never enter the alternate screen and Compat already draws in the normal screen, so neither needs this.
+- **Exit before the guard drops.** Compute the exit code, drop `Terminal` explicitly (or let `run`'s scope end), and only then return/exit. Never `std::process::exit` while a `Terminal` is alive.
+- **Flag behaviour.** `--no-cache` renders into a tempdir deleted on exit; `--clear-cache` clears the cache and continues; `--no-key-exit` makes `should_quit` ignore key events (SIGINT/SIGTERM still exit 130); `--fastfetch-args` is split on whitespace and appended last (no shell quoting).
+
+Map exit codes: `Ok`/keypress ⇒ 0, interrupted ⇒ 130, `Err` ⇒ print exactly one line to stderr, `1`.
 
 - [ ] **Step 4: Run tests**
 
