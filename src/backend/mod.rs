@@ -75,6 +75,9 @@ impl Backend {
                     if !status.success() {
                         anyhow::bail!("fastfetch exited with {status}");
                     }
+                    if manifest.fps > 0.0 {
+                        reprint_final_frame(dir, manifest, opts, fastfetch_anim)?;
+                    }
                 }
                 Ok(())
             }
@@ -173,6 +176,57 @@ fn read_frame(dir: &Path, index: u32) -> anyhow::Result<Vec<String>> {
     let bytes = std::fs::read(&path)
         .with_context(|| format!("failed to read cached frame {}", path.display()))?;
     Ok(split_lines(&String::from_utf8_lossy(&bytes)))
+}
+
+/// Reprint the last frame after a clean native exit.
+///
+/// fastfetch's `--dynamic-interval` loop runs in the alternate screen, so its
+/// exit erases the animation. Drawing the final frame again in the normal
+/// screen leaves the user with the fetch they asked for. This deliberately does
+/// not call [`Terminal::compose_ready`]: the alternate screen is already gone
+/// and homing/clearing would wipe whatever the terminal restored.
+fn reprint_final_frame(
+    dir: &Path,
+    manifest: &Manifest,
+    opts: &RunOpts,
+    fastfetch_anim: &Path,
+) -> anyhow::Result<()> {
+    let lines = build_final_lines(dir, manifest, opts, fastfetch_anim)?;
+    write_lines(&lines)
+}
+
+/// Compose the last frame beside info, without touching the screen state.
+///
+/// Split from [`reprint_final_frame`] so the selection and composition can be
+/// tested without writing to stdout.
+fn build_final_lines(
+    dir: &Path,
+    manifest: &Manifest,
+    opts: &RunOpts,
+    fastfetch_anim: &Path,
+) -> anyhow::Result<Vec<String>> {
+    let Some(index) = final_frame_index(manifest.frame_count) else {
+        return Ok(Vec::new());
+    };
+    let art = read_frame(dir, index)?;
+    // Native is never selected with `--no-fetch` by the CLI, but keep this
+    // total for a direct caller.
+    let info = if opts.no_fetch {
+        Vec::new()
+    } else {
+        capture_info(fastfetch_anim)?
+    };
+    Ok(compose_final(&art, &info))
+}
+
+/// Compose one art frame beside info with the standard gap.
+fn compose_final(art: &[String], info: &[String]) -> Vec<String> {
+    compat::compose(art, info, 2)
+}
+
+/// 0-based index of the last cached frame, or `None` for an empty render.
+fn final_frame_index(frame_count: u32) -> Option<u32> {
+    frame_count.checked_sub(1)
 }
 
 /// Capture one stock-fastfetch info column.
@@ -623,6 +677,50 @@ mod tests {
         );
 
         assert!(which_in("missing-anim", &path).is_none());
+    }
+
+    #[test]
+    fn reprint_writes_the_final_frame_without_clearing() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("frames")).unwrap();
+        std::fs::write(dir.path().join("frames/000001.ansi"), b"FIRST-FRAME\n").unwrap();
+        std::fs::write(dir.path().join("frames/000002.ansi"), b"SECOND-FRAME\n").unwrap();
+
+        let opts = RunOpts {
+            info_interval_ms: 1000,
+            passthrough: Vec::new(),
+            no_fetch: true,
+            no_key_exit: false,
+            loops: 0,
+        };
+        let m = manifest(20.0, 2);
+        let lines = build_final_lines(dir.path(), &m, &opts, Path::new("/nonexistent")).unwrap();
+        let joined = lines.join("\n");
+        assert!(
+            joined.contains("SECOND-FRAME"),
+            "must reprint the last frame"
+        );
+        assert!(
+            !joined.contains("FIRST-FRAME"),
+            "must not reprint an earlier frame"
+        );
+        // The alternate screen is already gone: homing or clearing would erase
+        // whatever the terminal restored.
+        assert!(!joined.contains("\x1b[H"));
+        assert!(!joined.contains("\x1b[J"));
+        assert_eq!(lines.len(), 1);
+
+        // Fixed info text still lands beside the art, with no screen control.
+        let composed =
+            compose_final(&["SECOND-FRAME".to_string()], &["INFO-LINE".to_string()]).join("\n");
+        assert!(composed.contains("SECOND-FRAME"));
+        assert!(composed.contains("INFO-LINE"));
+        assert!(!composed.contains("\x1b[H"));
+        assert!(!composed.contains("\x1b[J"));
+
+        assert_eq!(final_frame_index(0), None);
+        assert_eq!(final_frame_index(1), Some(0));
+        assert_eq!(final_frame_index(2), Some(1));
     }
 
     #[test]
