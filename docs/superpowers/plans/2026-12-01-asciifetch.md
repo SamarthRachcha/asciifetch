@@ -860,8 +860,10 @@ Mirror the existing spin test target in `CMakeLists.txt` (it lives in the same `
     )
 ```
 
-Run: `cmake -S vendor/fastfetch -B vendor/fastfetch/build -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTS=ON && cmake --build vendor/fastfetch/build --target fastfetch-test-anim -j`
+Run: `cmake -S vendor/fastfetch -B vendor/fastfetch/build -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTS=ON -DENABLE_VULKAN=OFF -DENABLE_OPENCL=OFF && cmake --build vendor/fastfetch/build --target fastfetch-test-anim -j`
 Expected: FAIL — `logo/anim/anim.h` not found.
+
+The two `ENABLE_*` flags are required on this machine: `libvulkan`/`libOpenCL` are installed without their headers, so CMake detects the features and then the build fails on `vulkan/vulkan.h` / `CL/cl.h`. Disabling them only removes Vulkan/OpenCL GPU probes; the other GPU backends remain. The build tree is already warm with these flags.
 
 - [ ] **Step 3: Implement the enum, options, and `ffAsciiAnimFrameAt`**
 
@@ -893,7 +895,9 @@ Expected: `anim: ok`.
 
 - [ ] **Step 5: Implement `ffAsciiAnimPrint` and dispatch it**
 
-`ffAsciiAnimPrint` reads `<source>/manifest.json` (yyjson is already linked), takes `frame_count`, and builds `<source>/frames/%06u.ansi` with the 1-based frame index. Read the file, trim **one** trailing newline, and call `ffLogoPrintChars(buf, false)` like spin does. Cache `frame_count` in a static keyed by the source path so a `--watch` run does not re-read the manifest every tick.
+`ffAsciiAnimPrint` reads `<source>/manifest.json` (yyjson is already available through `common/FFStrbuf.h`; use `yyjson_read_file(path, YYJSON_READ_NOFLAG, nullptr, nullptr)` then `yyjson_get_uint(yyjson_obj_get(root, "frame_count"))`), and builds `<source>/frames/%06u.ansi` with the 1-based frame index. Read the file, trim **exactly one** trailing newline (the line-cache builder turns a trailing `\n` into an extra empty line, which would add a row), and call `ffLogoPrintChars(buf, false)`. `false` keeps the art's own SGR; the builder sets `instance.state.logoWidth/logoHeight` from the content, so do not size it by hand.
+
+Cache `frame_count` in a static keyed by the source path (`FFstrbuf` + `uint32_t`) so a `--watch` run does not re-read the manifest every tick. When the manifest or a frame is missing, print a one-line error to stderr and return instead of aborting, so the info column still renders.
 
 Hook into `ffLogoPrint` exactly like spin:
 
@@ -903,6 +907,8 @@ if (options->type == FF_LOGO_TYPE_ASCII_ANIM) {
     return;
 }
 ```
+
+Skipping the redraw on an unchanged frame is safe: `ffLogoPrintLine` still offsets the info column by `instance.state.logoWidth` (`\e[<n>C`) and clears the rest of the line, so the previous frame stays visible without flicker.
 
 Add `src/logo/anim/anim.c` to the `LIBFASTFETCH_SRC` list in `CMakeLists.txt` next to `src/logo/spin/spin.c`.
 
@@ -940,7 +946,7 @@ git commit -m "feat(fastfetch): ascii-anim logo type"
 
 - [ ] **Step 1: Implement `ffAsciiAnimTick`**
 
-Static state: `startMs`, `lastDrawnIndex`, `printed`, and a `bool started`. On first call set `startMs = ffTimeGetTick()` (declared `static inline` in `common/time.h`, milliseconds). Compute `ffAsciiAnimFrameAt(now - startMs, instance.config.logo.anim.fps, count, loops)` where `count` comes from the same cached manifest read as `ffAsciiAnimPrint`. Return `DONE` on `.done`; `REDRAW` when `.index != lastDrawnIndex` (store it); else `IDLE`.
+Static state: `startMs`, `lastDrawnIndex`, `printed`, and a `bool started`. **Return `IDLE` immediately unless `instance.config.logo.type == FF_LOGO_TYPE_ASCII_ANIM`** — the dynamic loop calls this unconditionally, and without the guard it would take over `ffSpinTick`'s refresh cadence. Otherwise, on first call set `startMs = ffTimeGetTick()` (declared `static inline` in `common/time.h`, milliseconds). Compute `ffAsciiAnimFrameAt(now - startMs, instance.config.logo.anim.fps, count, loops)` where `count` comes from the same cached manifest read as `ffAsciiAnimPrint`. Return `DONE` on `.done`; `REDRAW` when `.index != lastDrawnIndex` (store it); else `IDLE`.
 
 - [ ] **Step 2: Wire the dynamic loop**
 
@@ -991,6 +997,8 @@ In `ffListFeatures` (`src/common/impl/init.c`) add `"ascii-anim\n"` unconditiona
 cmake --build vendor/fastfetch/build -j
 ./vendor/fastfetch/build/fastfetch --list-features | grep -x ascii-anim
 ```
+
+Configure first with the same flags if the build dir is fresh: `cmake -S vendor/fastfetch -B vendor/fastfetch/build -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTS=ON -DENABLE_VULKAN=OFF -DENABLE_OPENCL=OFF`.
 Expected: prints `ascii-anim`.
 
 - [ ] **Step 5: Verify finite loops exit**
