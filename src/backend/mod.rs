@@ -38,6 +38,9 @@ pub enum Backend {
 pub struct RunOpts {
     pub info_interval_ms: u64,
     pub passthrough: Vec<String>,
+    /// Skip capturing fastfetch's info column. Only the Compat backend consumes
+    /// this; the Native backend renders info inside fastfetch itself. Task 9
+    /// must therefore not select Native when `--no-fetch` is requested.
     pub no_fetch: bool,
     pub no_key_exit: bool,
     pub loops: u32,
@@ -68,7 +71,11 @@ impl Backend {
                     .stderr(Stdio::inherit())
                     .spawn()
                     .with_context(|| format!("failed to run {}", fastfetch_anim.display()))?;
-                supervise(child, term, !opts.no_key_exit)?;
+                if let Some(status) = supervise(child, term, !opts.no_key_exit)? {
+                    if !status.success() {
+                        anyhow::bail!("fastfetch exited with {status}");
+                    }
+                }
                 Ok(())
             }
             Backend::Compat { fastfetch } => {
@@ -271,14 +278,16 @@ pub fn resolve(
 /// Poll a child until it exits or the user quits, reaping it on every path.
 ///
 /// `quit_on_key` selects whether any key quits (`term.should_quit`) or only a
-/// real signal does (`term.interrupted`). A failure from the terminal is not
-/// allowed to leak a zombie: the child is killed and waited for before the
-/// error is returned.
+/// real signal does (`term.interrupted`).
+///
+/// Returns `None` when the child was killed because the user quit; `Some(status)`
+/// when it exited on its own. A failure from the terminal is not allowed to leak
+/// a zombie: the child is killed and waited for before the error is returned.
 pub fn supervise(
     mut child: Child,
     term: &mut Terminal,
     quit_on_key: bool,
-) -> anyhow::Result<ExitStatus> {
+) -> anyhow::Result<Option<ExitStatus>> {
     loop {
         let quit = if quit_on_key {
             term.should_quit()
@@ -295,11 +304,12 @@ pub fn supervise(
         };
         if quit {
             let _ = child.kill();
-            return child.wait().context("failed to wait for fastfetch");
+            child.wait().context("failed to wait for fastfetch")?;
+            return Ok(None);
         }
 
         match child.try_wait() {
-            Ok(Some(status)) => return Ok(status),
+            Ok(Some(status)) => return Ok(Some(status)),
             Ok(None) => std::thread::sleep(Duration::from_millis(16)),
             Err(err) => {
                 let _ = child.kill();
@@ -310,19 +320,36 @@ pub fn supervise(
     }
 }
 
-/// Locate `name` in `$PATH`.
+/// Locate `name` under `path`, requiring a regular file with an execute bit.
 ///
-/// Used by Task 9's CLI wiring. A hit must be a regular file; the spawn itself
-/// still reports a non-executable file.
-#[allow(dead_code)]
-pub(crate) fn which(name: &str) -> Option<PathBuf> {
-    let path = std::env::var_os("PATH")?;
-    std::env::split_paths(&path)
+/// A non-executable file is not a usable binary, so it must not shadow a
+/// runnable one later in `$PATH`.
+pub(crate) fn which_in(name: &str, path: &std::ffi::OsStr) -> Option<PathBuf> {
+    std::env::split_paths(path)
         .map(|dir| dir.join(name))
-        .find(|candidate| candidate.is_file())
+        .find(|candidate| is_executable(candidate))
 }
 
-/// True when `<bin> --list-features` prints a line exactly equal to `ascii-anim`.
+/// True when `candidate` is a regular file with at least one execute bit set.
+fn is_executable(candidate: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+
+    candidate
+        .metadata()
+        .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+}
+
+/// Locate `name` in `$PATH`.
+///
+/// Used by Task 9's CLI wiring. A hit must be a regular file with an execute
+/// bit set.
+#[allow(dead_code)]
+pub(crate) fn which(name: &str) -> Option<PathBuf> {
+    which_in(name, &std::env::var_os("PATH")?)
+}
+
+/// True when `<bin> --list-features` prints a line whose trimmed content equals
+/// `ascii-anim`.
 ///
 /// Used by Task 9's CLI wiring.
 #[allow(dead_code)]
@@ -340,6 +367,7 @@ mod tests {
     use super::native;
     use super::*;
     use crate::manifest::Manifest;
+    use crate::term::{FakeKeys, Key};
     use std::path::Path;
 
     fn manifest(fps: f32, frame_count: u32) -> Manifest {
@@ -438,6 +466,43 @@ mod tests {
     }
 
     #[test]
+    fn native_args_pin_the_exact_vector() {
+        let m = Manifest {
+            schema: 1,
+            frame_count: 30,
+            fps: 20.0,
+            cols: 40,
+            rows: 20,
+            source: "x".into(),
+            converter: "1.13.1".into(),
+            ffmpeg: "8".into(),
+            last_used_unix: 0,
+        };
+        let a = native::args(
+            Path::new("/cache/k"),
+            &m,
+            1000,
+            0,
+            &["--pipe".into(), "false".into()],
+        );
+        assert_eq!(
+            a,
+            [
+                "--logo-ascii-anim",
+                "/cache/k",
+                "--logo-ascii-anim-fps",
+                "20",
+                "--dynamic-interval",
+                "50",
+                "--logo-ascii-anim-info-interval",
+                "1000",
+                "--pipe",
+                "false",
+            ]
+        );
+    }
+
+    #[test]
     fn native_args_include_finite_loops_only_when_set() {
         let m = manifest(10.0, 3);
         let s = native::args(Path::new("/k"), &m, 1000, 2, &[]).join(" ");
@@ -461,8 +526,109 @@ mod tests {
     }
 
     #[test]
+    fn resolution_prefers_anim_over_features_and_survives_a_missing_env() {
+        // Anim wins even when fastfetch advertises ascii-anim; the probe is not
+        // consulted at all.
+        let probed = std::cell::Cell::new(false);
+        let b = resolve(
+            BackendChoice::Auto,
+            None,
+            |n| match n {
+                "fastfetch-anim" => Some("/usr/bin/fastfetch-anim".into()),
+                "fastfetch" => Some("/usr/bin/fastfetch".into()),
+                _ => None,
+            },
+            |_| {
+                probed.set(true);
+                true
+            },
+        );
+        assert!(
+            matches!(b, Backend::Native{fastfetch_anim} if fastfetch_anim == Path::new("/usr/bin/fastfetch-anim"))
+        );
+        assert!(!probed.get(), "anim must not trigger the feature probe");
+
+        // A missing env override falls through to anim, not to the compat path.
+        let b = resolve(
+            BackendChoice::Auto,
+            Some("/missing/ff"),
+            |n| (n == "fastfetch-anim").then(|| "/usr/bin/fastfetch-anim".into()),
+            |_| false,
+        );
+        assert!(
+            matches!(b, Backend::Native{fastfetch_anim} if fastfetch_anim == Path::new("/usr/bin/fastfetch-anim"))
+        );
+    }
+
+    #[test]
+    fn supervise_reports_a_natural_success() {
+        let child = Command::new("true").spawn().unwrap();
+        let mut term = Terminal::with_source(Box::new(FakeKeys::new(vec![])));
+        let status = supervise(child, &mut term, true)
+            .unwrap()
+            .expect("natural exit");
+        assert!(status.success());
+    }
+
+    #[test]
+    fn supervise_reports_a_natural_failure() {
+        let child = Command::new("false").spawn().unwrap();
+        let mut term = Terminal::with_source(Box::new(FakeKeys::new(vec![])));
+        let status = supervise(child, &mut term, true)
+            .unwrap()
+            .expect("natural exit");
+        assert!(!status.success());
+    }
+
+    #[test]
+    fn supervise_returns_none_on_key_quit() {
+        let child = Command::new("sleep").arg("5").spawn().unwrap();
+        let mut term = Terminal::with_source(Box::new(FakeKeys::new(vec![Some(Key::Char('q'))])));
+        let start = Instant::now();
+        let status = supervise(child, &mut term, true).unwrap();
+        assert!(status.is_none());
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "quit must not wait for the child"
+        );
+    }
+
+    #[test]
+    fn supervise_returns_none_on_signal_quit() {
+        let child = Command::new("sleep").arg("5").spawn().unwrap();
+        let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let mut term = Terminal::with_source_and_flag(Box::new(FakeKeys::new(vec![])), flag);
+        let status = supervise(child, &mut term, false).unwrap();
+        assert!(status.is_none());
+    }
+
+    #[test]
+    fn which_in_requires_an_executable_bit() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let plain_dir = tempfile::tempdir().unwrap();
+        let exec_dir = tempfile::tempdir().unwrap();
+        let plain = plain_dir.path().join("fastfetch-anim");
+        let exec = exec_dir.path().join("fastfetch-anim");
+        std::fs::write(&plain, b"").unwrap();
+        std::fs::write(&exec, b"").unwrap();
+        std::fs::set_permissions(&plain, std::fs::Permissions::from_mode(0o644)).unwrap();
+        std::fs::set_permissions(&exec, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let path = std::env::join_paths([plain_dir.path(), exec_dir.path()]).unwrap();
+        let found = which_in("fastfetch-anim", &path).expect("executable found");
+        assert_eq!(
+            found, exec,
+            "a non-executable file must not shadow an executable one"
+        );
+
+        assert!(which_in("missing-anim", &path).is_none());
+    }
+
+    #[test]
     fn resolve_native_choice_uses_env_without_probing() {
         let dir = tempfile::tempdir().unwrap();
+
         let env = dir.path().join("ff");
         std::fs::write(&env, b"").unwrap();
         let probed = std::cell::Cell::new(false);
