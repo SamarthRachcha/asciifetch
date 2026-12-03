@@ -1,0 +1,312 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 80a6d60d1..69dc387d7 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -564,6 +564,7 @@ set(LIBFASTFETCH_SRC
+     src/detection/zpool/zpool.c
+     src/logo/builtin.c
+     src/logo/logo.c
++    src/logo/anim/anim.c
+     src/logo/spin/render.c
+     src/logo/spin/spin.c
+     src/modules/modules.c
+@@ -2393,6 +2394,13 @@ if (BUILD_TESTS)
+         PRIVATE libfastfetch
+     )
+ 
++    add_executable(fastfetch-test-anim
++        tests/anim.c
++    )
++    target_link_libraries(fastfetch-test-anim
++        PRIVATE libfastfetch
++    )
++
+     add_executable(fastfetch-test-strbuf
+         tests/strbuf.c
+     )
+@@ -2526,6 +2534,7 @@ if (BUILD_TESTS)
+         add_test(NAME test-glob COMMAND fastfetch-test-glob)
+     endif()
+     add_test(NAME test-spin COMMAND fastfetch-test-spin)
++    add_test(NAME test-anim COMMAND fastfetch-test-anim)
+     add_test(NAME test-strbuf COMMAND fastfetch-test-strbuf)
+     add_test(NAME test-list COMMAND fastfetch-test-list)
+     add_test(NAME test-format COMMAND fastfetch-test-format)
+diff --git a/src/logo/anim/anim.c b/src/logo/anim/anim.c
+new file mode 100644
+index 000000000..04ec4215f
+--- /dev/null
++++ b/src/logo/anim/anim.c
+@@ -0,0 +1,102 @@
++#include "logo/anim/anim.h"
++
++#include "common/FFstrbuf.h"
++#include "common/io.h"
++#include "logo/logo.h"
++
++#include <math.h>
++#include <stdio.h>
++
++FFAsciiAnimFrame ffAsciiAnimFrameAt(double elapsedMs, double fps, uint32_t count, uint32_t loops) {
++    if (fps <= 0 || count == 0) {
++        return (FFAsciiAnimFrame) { .index = 0, .done = false };
++    }
++
++    if (!(elapsedMs > 0)) {
++        elapsedMs = 0; // also catches NaN
++    }
++    const uint64_t total = (uint64_t) floor(elapsedMs * fps / 1000.0);
++    return (FFAsciiAnimFrame) {
++        .index = (uint32_t) (total % count),
++        .done = loops > 0 && total >= (uint64_t) count * loops,
++    };
++}
++
++static FFstrbuf cachedSource;
++static bool cachedSourceInit = false;
++static uint32_t cachedFrameCount = 0;
++static bool cachedFrameCountValid = false;
++
++static uint32_t animReadFrameCount(const FFstrbuf* source) {
++    FF_STRBUF_AUTO_DESTROY path = ffStrbufCreate();
++    ffStrbufSetF(&path, "%s/manifest.json", source->chars);
++
++    yyjson_doc* doc = yyjson_read_file(path.chars, YYJSON_READ_NOFLAG, nullptr, nullptr);
++    if (!doc) {
++        return 0;
++    }
++
++    uint32_t count = 0;
++    yyjson_val* root = yyjson_doc_get_root(doc);
++    yyjson_val* value = root ? yyjson_obj_get(root, "frame_count") : nullptr;
++    if (value && yyjson_is_uint(value)) {
++        const uint64_t parsed = yyjson_get_uint(value);
++        if (parsed > 0 && parsed <= UINT32_MAX) {
++            count = (uint32_t) parsed;
++        }
++    }
++
++    yyjson_doc_free(doc);
++    return count;
++}
++
++uint32_t ffAsciiAnimFrameCount(void) {
++    const FFOptionsLogo* options = &instance.config.logo;
++    if (!cachedSourceInit) {
++        ffStrbufInit(&cachedSource);
++        cachedSourceInit = true;
++    }
++
++    if (cachedFrameCountValid && ffStrbufEqual(&cachedSource, &options->source)) {
++        return cachedFrameCount;
++    }
++
++    ffStrbufSet(&cachedSource, &options->source);
++    cachedFrameCount = animReadFrameCount(&options->source);
++    cachedFrameCountValid = true;
++    return cachedFrameCount;
++}
++
++static void animPrintFrame(uint32_t index) {
++    const FFOptionsLogo* options = &instance.config.logo;
++
++    FF_STRBUF_AUTO_DESTROY path = ffStrbufCreate();
++    ffStrbufSetF(&path, "%s/frames/%06u.ansi", options->source.chars, (unsigned) index);
++
++    FF_STRBUF_AUTO_DESTROY content = ffStrbufCreate();
++    if (!ffReadFileBuffer(path.chars, &content)) {
++        if (instance.config.display.showErrors) {
++            fprintf(stderr, "Logo (ascii-anim): failed to read frame %s\n", path.chars);
++        }
++        return;
++    }
++
++    // The line cache turns a trailing newline into an extra empty line, which
++    // would add a row to the logo.
++    if (content.length > 0 && content.chars[content.length - 1] == '\n') {
++        content.chars[--content.length] = '\0';
++    }
++
++    ffLogoPrintChars(content.chars, false);
++}
++
++void ffAsciiAnimPrint(void) {
++    if (ffAsciiAnimFrameCount() == 0) {
++        if (instance.config.display.showErrors) {
++            fprintf(stderr, "Logo (ascii-anim): no frames found in %s\n", instance.config.logo.source.chars);
++        }
++        return;
++    }
++
++    animPrintFrame(1);
++}
+diff --git a/src/logo/anim/anim.h b/src/logo/anim/anim.h
+new file mode 100644
+index 000000000..6e1369166
+--- /dev/null
++++ b/src/logo/anim/anim.h
+@@ -0,0 +1,32 @@
++#pragma once
++
++#include <stdbool.h>
++#include <stdint.h>
++
++// The ascii-anim logo: ANSI frames pre-rendered by asciifetch and described by
++// `<source>/manifest.json`. This module selects a frame and prints it; the
++// `--watch` loop drives playback by calling `ffAsciiAnimPrint` again.
++
++typedef enum FFAsciiAnimTick {
++    FF_ASCII_ANIM_IDLE = 0,
++    FF_ASCII_ANIM_REDRAW,
++    FF_ASCII_ANIM_DONE,
++} FFAsciiAnimTick;
++
++typedef struct FFAsciiAnimFrame {
++    uint32_t index;
++    bool done;
++} FFAsciiAnimFrame;
++
++// The frame to draw at `elapsedMs` for `count` frames at `fps`, played `loops`
++// times (0 = forever). Pure: reads no state and does no I/O.
++FFAsciiAnimFrame ffAsciiAnimFrameAt(double elapsedMs, double fps, uint32_t count, uint32_t loops);
++
++// Reads `<source>/manifest.json` and returns its `frame_count`, or 0 when the
++// manifest is missing or malformed. The result is cached per source path, so
++// repeated calls (including from `ffAsciiAnimTick`) do not re-read the file.
++uint32_t ffAsciiAnimFrameCount(void);
++
++// Draws the current frame, which is the first one until the dynamic loop
++// starts driving playback.
++void ffAsciiAnimPrint(void);
+diff --git a/src/logo/logo.c b/src/logo/logo.c
+index 44d76ce0c..2a978d777 100644
+--- a/src/logo/logo.c
++++ b/src/logo/logo.c
+@@ -8,6 +8,7 @@
+ #include "detection/os/os.h"
+ #include "detection/terminalshell/terminalshell.h"
+ #include "detection/terminalsize/terminalsize.h"
++#include "logo/anim/anim.h"
+ #include "logo/spin/spin.h"
+ 
+ #include <ctype.h>
+@@ -660,6 +661,11 @@ void ffLogoPrint(void) {
+         return;
+     }
+ 
++    if (options->type == FF_LOGO_TYPE_ASCII_ANIM) {
++        ffAsciiAnimPrint();
++        return;
++    }
++
+     // If the source is not set, we can directly print the detected logo.
+     if (options->source.length == 0) {
+         ffLogoPrintDetected(options->type == FF_LOGO_TYPE_SMALL ? FF_LOGO_SIZE_SMALL : FF_LOGO_SIZE_NORMAL);
+diff --git a/src/options/logo.c b/src/options/logo.c
+index ca6e881d7..be903e31c 100644
+--- a/src/options/logo.c
++++ b/src/options/logo.c
+@@ -90,6 +90,9 @@ void ffOptionsInitLogo(FFOptionsLogo* options) {
+     options->spin.speedPerRound = 0.0f; // 0: not set, see `ffSpinTick`
+     options->spin.tilt = 0.0f;
+     options->spin.angle = 0.0f;
++    options->anim.fps = 24.0;
++    options->anim.loops = 0;
++    options->anim.infoIntervalMs = 1000;
+ 
+ #if FF_HAVE_CHAFA
+     options->chafaFgOnly = false;
+@@ -139,6 +142,7 @@ bool ffOptionsParseLogoCommandLine(FFOptionsLogo* options, const char* key, cons
+                                                                            { "chafa", FF_LOGO_TYPE_IMAGE_CHAFA },
+                                                                            { "raw", FF_LOGO_TYPE_IMAGE_RAW },
+                                                                            { "spin", FF_LOGO_TYPE_SPIN },
++                                                                           { "ascii-anim", FF_LOGO_TYPE_ASCII_ANIM },
+                                                                            { "none", FF_LOGO_TYPE_NONE },
+                                                                            {},
+                                                                        });
+@@ -213,6 +217,15 @@ bool ffOptionsParseLogoCommandLine(FFOptionsLogo* options, const char* key, cons
+             options->spin.tilt = logoParseFloat(key, value, -80.0f, 80.0f);
+         } else if (ffStrEqualsIgnCase(subKey, "spin-angle")) {
+             options->spin.angle = logoParseFloat(key, value, 0.0f, 360.0f);
++        } else if (ffStrEqualsIgnCase(subKey, "ascii-anim")) {
++            ffOptionParseString(key, value, &options->source);
++            options->type = FF_LOGO_TYPE_ASCII_ANIM;
++        } else if (ffStrEqualsIgnCase(subKey, "ascii-anim-fps")) {
++            options->anim.fps = logoParseFloat(key, value, 0.0f, 240.0f);
++        } else if (ffStrEqualsIgnCase(subKey, "ascii-anim-loop")) {
++            options->anim.loops = ffOptionParseUInt32(key, value);
++        } else if (ffStrEqualsIgnCase(subKey, "ascii-anim-info-interval")) {
++            options->anim.infoIntervalMs = ffOptionParseUInt32(key, value);
+         } else {
+             return false;
+         }
+diff --git a/src/options/logo.h b/src/options/logo.h
+index aec544803..bb6682f68 100644
+--- a/src/options/logo.h
++++ b/src/options/logo.h
+@@ -22,6 +22,7 @@ typedef enum FFLogoType: uint8_t {
+     FF_LOGO_TYPE_IMAGE_CHAFA,        // image file, printed as ascii art using libchafa
+     FF_LOGO_TYPE_IMAGE_RAW,          // image file, printed as raw binary string
+     FF_LOGO_TYPE_SPIN,               // builtin logo (or a text file) drawn as a 3D slab, one turn step per `--watch` refresh
++    FF_LOGO_TYPE_ASCII_ANIM,         // pre-rendered ANSI frames in a directory, drawn one frame per `--watch` refresh
+     FF_LOGO_TYPE_NONE,               // `--logo none`, but still applies colors to the system information output (unless `--pipe` is set)
+ } FFLogoType;
+ 
+@@ -32,6 +33,12 @@ typedef struct FFOptionsLogoSpin {
+     float angle;         // rotation of the first frame in degrees; drawn as is without `--watch`
+ } FFOptionsLogoSpin;
+ 
++typedef struct FFOptionsLogoAsciiAnim {
++    double fps;              // frame rate of the pre-rendered frames
++    uint32_t loops;          // 0: play forever
++    uint32_t infoIntervalMs; // how often the information column may be refreshed
++} FFOptionsLogoAsciiAnim;
++
+ typedef enum FFLogoPosition: uint8_t {
+     FF_LOGO_POSITION_LEFT,
+     FF_LOGO_POSITION_TOP,
+@@ -56,6 +63,7 @@ typedef struct FFOptionsLogo {
+     FFLogoType type;
+     FFLogoPosition position;
+     FFOptionsLogoSpin spin;
++    FFOptionsLogoAsciiAnim anim;
+     FFstrbuf colors[FASTFETCH_LOGO_MAX_COLORS];
+     uint32_t width;
+     uint32_t height;
+diff --git a/tests/anim.c b/tests/anim.c
+new file mode 100644
+index 000000000..a88bc85b0
+--- /dev/null
++++ b/tests/anim.c
+@@ -0,0 +1,31 @@
++#include "fastfetch.h"
++#include "logo/anim/anim.h"
++#include <stdio.h>
++#include <stdlib.h>
++
++#define VERIFY(e) do { if (!(e)) { fprintf(stderr, "anim test failed [%d]: %s\n", __LINE__, #e); exit(1); } } while (0)
++
++static void testFrameAt(void) {
++    // 10 fps, 3 frames: 0ms->0, 99ms->0, 100ms->1, 299ms->2
++    VERIFY(ffAsciiAnimFrameAt(0,   10.0, 3, 0).index == 0);
++    VERIFY(ffAsciiAnimFrameAt(99,  10.0, 3, 0).index == 0);
++    VERIFY(ffAsciiAnimFrameAt(100, 10.0, 3, 0).index == 1);
++    VERIFY(ffAsciiAnimFrameAt(299, 10.0, 3, 0).index == 2);
++    // wraps at 300ms
++    VERIFY(ffAsciiAnimFrameAt(300, 10.0, 3, 0).index == 0);
++    // 1 loop ends at 300ms
++    VERIFY(ffAsciiAnimFrameAt(299, 10.0, 3, 1).done == false);
++    VERIFY(ffAsciiAnimFrameAt(300, 10.0, 3, 1).done == true);
++    // 0 loops never ends
++    VERIFY(ffAsciiAnimFrameAt(99999, 10.0, 3, 0).done == false);
++    // fps 0 is a still: frame 0 forever
++    VERIFY(ffAsciiAnimFrameAt(5000, 0.0, 1, 0).index == 0);
++    // count 0 must not divide by zero
++    VERIFY(ffAsciiAnimFrameAt(100, 10.0, 0, 0).index == 0);
++}
++
++int main(void) {
++    testFrameAt();
++    puts("anim: ok");
++    return 0;
++}
