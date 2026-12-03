@@ -54,10 +54,8 @@ fn skip_escape(chars: &mut std::str::Chars<'_>) {
         Some('(') | Some(')') | Some('*') | Some('+') | Some('#') | Some('%') => {
             chars.next();
         }
-        // A bare ST (`ESC \`) outside a string sequence draws nothing: consume
-        // the `\` rather than leaving it to be counted as one cell.
-        Some('\\') => {}
-        // Two-byte escape (e.g. ESC =): already consumed.
+        // Two-byte escape (e.g. ESC =, bare ST `ESC \`): the second byte is
+        // already consumed by the `match` scrutinee and draws nothing.
         Some(_) => {}
     }
 }
