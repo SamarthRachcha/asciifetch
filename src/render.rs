@@ -67,7 +67,10 @@ impl RenderOptions {
 
 /// Render an fps for ffmpeg and fingerprints: an integer when whole, otherwise
 /// at most three decimals (`30`, `29.97`), so values are stable across runs.
-fn fps_label(fps: f32) -> String {
+///
+/// Shared with the native backend so the ffmpeg filter, the cache fingerprint,
+/// and the fastfetch flag can never disagree about the effective rate.
+pub(crate) fn fps_label(fps: f32) -> String {
     if !fps.is_finite() {
         return "0".to_string();
     }

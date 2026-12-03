@@ -28,6 +28,25 @@ pub fn compose(art: &[String], info: &[String], gap: usize) -> Vec<String> {
     out
 }
 
+/// Frame index for an elapsed time, mirroring the C tick exactly.
+///
+/// `total` is the number of frame periods elapsed, computed in `f64` so large
+/// elapsed times cannot overflow the multiplication. A still (`fps <= 0`) or an
+/// empty render (`count == 0`) always shows frame 0. `None` means a finite loop
+/// budget is exhausted.
+pub fn frame_at(elapsed_ms: u64, fps: f32, count: u32, loops: u32) -> Option<u32> {
+    if fps <= 0.0 || count == 0 {
+        return Some(0);
+    }
+
+    let total = (elapsed_ms as f64 * f64::from(fps) / 1000.0).floor() as u64;
+    let count = u64::from(count);
+    if loops > 0 && total >= count.saturating_mul(u64::from(loops)) {
+        return None;
+    }
+    Some((total % count) as u32)
+}
+
 /// Build the stock-fastfetch command that prints info only.
 ///
 /// fastfetch drops colour when stdout is not a tty; `--pipe false` keeps it,
@@ -86,6 +105,19 @@ mod tests {
         assert_eq!(args(&colour), ["-l", "none", "--pipe", "false"]);
         let plain = info_command(ff, false);
         assert_eq!(args(&plain), ["-l", "none"]);
+    }
+
+    #[test]
+    fn frame_at_matches_the_c_implementation() {
+        assert_eq!(frame_at(0, 10.0, 3, 0), Some(0));
+        assert_eq!(frame_at(99, 10.0, 3, 0), Some(0));
+        assert_eq!(frame_at(100, 10.0, 3, 0), Some(1));
+        assert_eq!(frame_at(299, 10.0, 3, 0), Some(2));
+        assert_eq!(frame_at(300, 10.0, 3, 0), Some(0));
+        assert_eq!(frame_at(299, 10.0, 3, 1), Some(2));
+        assert_eq!(frame_at(300, 10.0, 3, 1), None);
+        assert_eq!(frame_at(99999, 10.0, 3, 0), Some(0));
+        assert_eq!(frame_at(5000, 0.0, 1, 0), Some(0));
     }
 
     #[test]
