@@ -122,7 +122,8 @@ asciifetch --no-cache example.mp4      # render to a temporary directory
 
 A terminal `Ctrl-C` is a normal keypress in raw mode and exits 0; a signal sent
 to the process exits 130. The terminal (cursor, raw mode) is restored on every
-exit path, including panics.
+catchable exit path, including panics. `SIGKILL` (`kill -9`) cannot be caught:
+if the terminal is left in raw mode, run `reset`.
 
 ## License
 
