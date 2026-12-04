@@ -45,7 +45,7 @@ index d6758bae0..a757ab0cf 100644
          stdout);
  }
 diff --git a/src/fastfetch.c b/src/fastfetch.c
-index 7c3c45ce9..287a6bb30 100644
+index 7c3c45ce9..41eda2854 100644
 --- a/src/fastfetch.c
 +++ b/src/fastfetch.c
 @@ -2,6 +2,7 @@
@@ -56,7 +56,7 @@ index 7c3c45ce9..287a6bb30 100644
  #include "logo/spin/spin.h"
  #include "common/FFcache.h"
  #include "common/commandoption.h"
-@@ -824,11 +825,21 @@ static void run(FFdata* data) {
+@@ -824,11 +825,30 @@ static void run(FFdata* data) {
              ffTimeSleep(instance.state.dynamicInterval);
              fputs("\e[H", stdout); // Move cursor to the top left corner to overwrite the previous output
              instance.state.keysHeight = 0; // Reset keysHeight so `ffLogoPrintRemaining` will recalculate it
@@ -65,20 +65,29 @@ index 7c3c45ce9..287a6bb30 100644
 -            // the modules instead of owning a timer of its own. A still logo, or any other logo
 -            // type, costs a single `false` here.
 -            if (ffSpinTick()) {
++            // Re-detection is expensive, so an animation refreshes it only once per
++            // `infoIntervalMs`. Every other logo type keeps the old every-round behaviour.
 +            static double lastInfoMs = 0; // not thread-safe; the loop is single-threaded
++            static bool needRefresh = true;
 +            const double nowMs = ffTimeGetTick();
-+            if (instance.config.logo.type != FF_LOGO_TYPE_ASCII_ANIM ||
++            if (needRefresh || instance.config.logo.type != FF_LOGO_TYPE_ASCII_ANIM ||
 +                nowMs - lastInfoMs >= (double) instance.config.logo.anim.infoIntervalMs)
 +            {
 +                ffCacheInvalidateAll(); // Drop cached detection results so this round re-detects them
 +                lastInfoMs = nowMs;
++                needRefresh = false;
 +            }
 +            const FFAsciiAnimTick animTick = ffAsciiAnimTick();
 +            if (animTick == FF_ASCII_ANIM_DONE) {
++                // The previous iteration already drained the line cache; this keeps
++                // the padding invariant before leaving the alternate screen.
 +                ffLogoPrintRemaining();
 +                ffFinish();
 +                exit(0);
 +            }
++            // `--logo-type spin`: one rotation step per refresh, so the logo turns in
++            // sync with the modules instead of owning a timer. A still or any other
++            // logo type costs a single `false`; `ascii-anim` owns its own clock.
 +            if (animTick == FF_ASCII_ANIM_REDRAW || ffSpinTick()) {
                  ffLogoPrint();
              }

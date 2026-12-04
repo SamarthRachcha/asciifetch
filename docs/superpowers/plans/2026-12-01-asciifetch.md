@@ -946,7 +946,7 @@ git commit -m "feat(fastfetch): ascii-anim logo type"
 
 - [ ] **Step 1: Implement `ffAsciiAnimTick`**
 
-Static state: `startMs`, `lastDrawnIndex`, `printed`, and a `bool started`. **Return `IDLE` immediately unless `instance.config.logo.type == FF_LOGO_TYPE_ASCII_ANIM`** — the dynamic loop calls this unconditionally, and without the guard it would take over `ffSpinTick`'s refresh cadence. Otherwise, on first call set `startMs = ffTimeGetTick()` (declared `static inline` in `common/time.h`, milliseconds). Compute `ffAsciiAnimFrameAt(now - startMs, instance.config.logo.anim.fps, count, loops)` where `count` comes from the same cached manifest read as `ffAsciiAnimPrint`. Return `DONE` on `.done`; `REDRAW` when `.index != lastDrawnIndex` (store it); else `IDLE`.
+Static state: `startMs`, `lastDrawnIndex`, and a `bool started` (`printed` is unnecessary: the initial frame is printed before the loop, and `loops >= 1 && count >= 1` implies DONE cannot precede a drawn frame). **Return `IDLE` immediately unless `instance.config.logo.type == FF_LOGO_TYPE_ASCII_ANIM`** — the dynamic loop calls this unconditionally, and without the guard it would take over `ffSpinTick`'s refresh cadence. Otherwise, on first call set `startMs = ffTimeGetTick()` (declared `static inline` in `common/time.h`, milliseconds). Compute `ffAsciiAnimFrameAt(now - startMs, instance.config.logo.anim.fps, count, loops)` where `count` comes from the same cached manifest read as `ffAsciiAnimPrint`. Return `DONE` on `.done`; `REDRAW` when `.index != lastDrawnIndex` (store it); else `IDLE`.
 
 - [ ] **Step 2: Wire the dynamic loop**
 
