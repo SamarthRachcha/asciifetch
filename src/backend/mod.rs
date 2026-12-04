@@ -395,18 +395,13 @@ fn is_executable(candidate: &Path) -> bool {
 
 /// Locate `name` in `$PATH`.
 ///
-/// Used by Task 9's CLI wiring. A hit must be a regular file with an execute
-/// bit set.
-#[allow(dead_code)]
+/// A hit must be a regular file with an execute bit set.
 pub(crate) fn which(name: &str) -> Option<PathBuf> {
     which_in(name, &std::env::var_os("PATH")?)
 }
 
 /// True when `<bin> --list-features` prints a line whose trimmed content equals
 /// `ascii-anim`.
-///
-/// Used by Task 9's CLI wiring.
-#[allow(dead_code)]
 pub(crate) fn probe_features(bin: &Path) -> bool {
     match Command::new(bin).arg("--list-features").output() {
         Ok(output) if output.status.success() => String::from_utf8_lossy(&output.stdout)
