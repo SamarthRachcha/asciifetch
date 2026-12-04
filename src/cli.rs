@@ -56,7 +56,7 @@ pub struct Args {
     pub info_interval_ms: u64,
 
     /// Extra fastfetch arguments, appended last (split on whitespace)
-    #[arg(long, value_name = "ARGS")]
+    #[arg(long, value_name = "ARGS", allow_hyphen_values = true)]
     pub fastfetch_args: Option<String>,
 
     /// Backend to use
@@ -168,5 +168,20 @@ mod tests {
         assert!(parse_fps("NaN").is_err());
         assert!(parse_fps("inf").is_err());
         assert!(parse_fps("fast").is_err());
+    }
+
+    #[test]
+    fn loop_is_the_documented_flag() {
+        let args = Args::try_parse_from(["asciifetch", "in.mp4", "--loop", "2"]).unwrap();
+        assert_eq!(args.loops, 2);
+        assert!(Args::try_parse_from(["asciifetch", "in.mp4", "--loops", "2"]).is_err());
+    }
+
+    #[test]
+    fn fastfetch_args_accept_hyphenated_values() {
+        let args =
+            Args::try_parse_from(["asciifetch", "in.mp4", "--fastfetch-args", "--pipe false"])
+                .unwrap();
+        assert_eq!(args.fastfetch_args.as_deref(), Some("--pipe false"));
     }
 }
