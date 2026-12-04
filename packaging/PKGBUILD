@@ -1,0 +1,45 @@
+# Maintainer: Samarth Rachcha <samarth@example.com>
+pkgname=asciifetch
+pkgver=0.1.0
+pkgrel=1
+pkgdesc="Play ASCII art from an image, GIF, or video beside system information"
+arch=('x86_64' 'aarch64')
+url="https://github.com/SamarthRachcha/asciifetch"
+# license=('MIT')  # TODO: choose a license before submitting to the AUR
+depends=('ffmpeg' 'ascii-image-converter' 'fastfetch')
+makedepends=('cargo' 'cmake' 'vulkan-headers' 'opencl-headers')
+# Cargo already uses thin LTO; makepkg's LTO flags would double it.
+options=('!lto')
+# Replace with the real checksums before publishing.
+sha256sums=('SKIP' 'SKIP')
+
+_ffver=2.72.0
+_ffurl="https://github.com/fastfetch-cli/fastfetch"
+
+source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz"
+        "fastfetch-$_ffver.tar.gz::$_ffurl/archive/refs/tags/$_ffver.tar.gz")
+
+prepare() {
+  cd "$srcdir"
+  # The patch is stored in the asciifetch tarball and applies to a pristine
+  # fastfetch 2.72.0 tree with -p1.
+  patch -Np1 -d "fastfetch-$_ffver" < "$pkgname-$pkgver/patches/0001-ascii-anim-logo.patch"
+}
+
+build() {
+  cd "$pkgname-$pkgver"
+  cargo build --release --locked
+
+  cmake -S "$srcdir/fastfetch-$_ffver" -B "$srcdir/fastfetch-build" \
+    -DCMAKE_BUILD_TYPE=Release \
+    -DBUILD_TESTS=OFF
+  cmake --build "$srcdir/fastfetch-build" -j"$(nproc)"
+}
+
+package() {
+  cd "$pkgname-$pkgver"
+  install -Dm755 target/release/asciifetch "$pkgdir/usr/bin/asciifetch"
+  # A separate name: the patched fastfetch never shadows the distro binary.
+  install -Dm755 "$srcdir/fastfetch-build/fastfetch" "$pkgdir/usr/bin/fastfetch-anim"
+  install -Dm644 README.md "$pkgdir/usr/share/doc/$pkgname/README.md"
+}

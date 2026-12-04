@@ -19,3 +19,10 @@ unicode-width = "0.2.3"
 [dev-dependencies]
 filetime = "0.2.30"
 tempfile = "3.27.0"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
+# `panic = "abort"` is intentionally omitted: `Terminal`'s Drop guard restores
+# the tty on panic, and aborting would skip it. The size win is small.

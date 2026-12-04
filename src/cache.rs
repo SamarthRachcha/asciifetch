@@ -385,10 +385,10 @@ fn dir_size(dir: &Path) -> Option<u64> {
             };
             if file_type.is_dir() {
                 stack.push(entry.path());
-            } else if file_type.is_file() {
-                if let Ok(meta) = entry.metadata() {
-                    total += meta.len();
-                }
+            } else if file_type.is_file()
+                && let Ok(meta) = entry.metadata()
+            {
+                total += meta.len();
             }
         }
     }
