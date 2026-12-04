@@ -32,16 +32,68 @@ index 80a6d60d1..69dc387d7 100644
      add_test(NAME test-strbuf COMMAND fastfetch-test-strbuf)
      add_test(NAME test-list COMMAND fastfetch-test-list)
      add_test(NAME test-format COMMAND fastfetch-test-format)
+diff --git a/src/common/impl/init.c b/src/common/impl/init.c
+index d6758bae0..a757ab0cf 100644
+--- a/src/common/impl/init.c
++++ b/src/common/impl/init.c
+@@ -287,6 +287,7 @@ void ffListFeatures(void) {
+ #if FF_HAVE_LUA
+         LUA_VERSION "\n"
+ #endif
++        "ascii-anim\n"
+         "",
+         stdout);
+ }
+diff --git a/src/fastfetch.c b/src/fastfetch.c
+index 7c3c45ce9..287a6bb30 100644
+--- a/src/fastfetch.c
++++ b/src/fastfetch.c
+@@ -2,6 +2,7 @@
+ #include "common/ffdata.h"
+ #include "detection/version/version.h"
+ #include "logo/logo.h"
++#include "logo/anim/anim.h"
+ #include "logo/spin/spin.h"
+ #include "common/FFcache.h"
+ #include "common/commandoption.h"
+@@ -824,11 +825,21 @@ static void run(FFdata* data) {
+             ffTimeSleep(instance.state.dynamicInterval);
+             fputs("\e[H", stdout); // Move cursor to the top left corner to overwrite the previous output
+             instance.state.keysHeight = 0; // Reset keysHeight so `ffLogoPrintRemaining` will recalculate it
+-            ffCacheInvalidateAll(); // Drop the detection results cached for the previous round, so that this round re-detects them
+-            // `--logo-type spin`: one rotation step per refresh, so the logo turns in sync with
+-            // the modules instead of owning a timer of its own. A still logo, or any other logo
+-            // type, costs a single `false` here.
+-            if (ffSpinTick()) {
++            static double lastInfoMs = 0; // not thread-safe; the loop is single-threaded
++            const double nowMs = ffTimeGetTick();
++            if (instance.config.logo.type != FF_LOGO_TYPE_ASCII_ANIM ||
++                nowMs - lastInfoMs >= (double) instance.config.logo.anim.infoIntervalMs)
++            {
++                ffCacheInvalidateAll(); // Drop cached detection results so this round re-detects them
++                lastInfoMs = nowMs;
++            }
++            const FFAsciiAnimTick animTick = ffAsciiAnimTick();
++            if (animTick == FF_ASCII_ANIM_DONE) {
++                ffLogoPrintRemaining();
++                ffFinish();
++                exit(0);
++            }
++            if (animTick == FF_ASCII_ANIM_REDRAW || ffSpinTick()) {
+                 ffLogoPrint();
+             }
+         } else {
 diff --git a/src/logo/anim/anim.c b/src/logo/anim/anim.c
 new file mode 100644
-index 000000000..35db09b5a
+index 000000000..5d299d4eb
 --- /dev/null
 +++ b/src/logo/anim/anim.c
-@@ -0,0 +1,106 @@
+@@ -0,0 +1,149 @@
 +#include "logo/anim/anim.h"
 +
 +#include "common/FFstrbuf.h"
 +#include "common/io.h"
++#include "common/time.h"
 +#include "logo/logo.h"
 +
 +#include <math.h>
@@ -66,6 +118,10 @@ index 000000000..35db09b5a
 +static bool cachedSourceInit = false;
 +static uint32_t cachedFrameCount = 0;
 +static bool cachedFrameCountValid = false;
++
++static bool started = false;
++static double startMs = 0;
++static uint32_t lastDrawnIndex = 0;
 +
 +static uint32_t animReadFrameCount(const FFstrbuf* source) {
 +    FF_STRBUF_AUTO_DESTROY path = ffStrbufCreate();
@@ -142,14 +198,52 @@ index 000000000..35db09b5a
 +        return;
 +    }
 +
-+    animPrintFrame(1);
++    animPrintFrame(lastDrawnIndex + 1);
++}
++
++FFAsciiAnimTick ffAsciiAnimTick(void) {
++    // The dynamic loop calls this for every logo type; without the guard it
++    // would drive the ascii-anim clock and hijack `ffSpinTick`'s cadence.
++    if (instance.config.logo.type != FF_LOGO_TYPE_ASCII_ANIM) {
++        return FF_ASCII_ANIM_IDLE;
++    }
++
++    const uint32_t count = ffAsciiAnimFrameCount();
++    if (count == 0) {
++        return FF_ASCII_ANIM_IDLE;
++    }
++
++    if (!started) {
++        startMs = ffTimeGetTick();
++        started = true;
++    }
++
++    const FFAsciiAnimFrame frame = ffAsciiAnimFrameAt(
++        ffTimeGetTick() - startMs,
++        instance.config.logo.anim.fps,
++        count,
++        instance.config.logo.anim.loops
++    );
++
++    if (frame.done) {
++        return FF_ASCII_ANIM_DONE;
++    }
++
++    // `lastDrawnIndex` starts at 0 because frame 1 was already printed before
++    // the loop began, so the first tick must not redraw it.
++    if (frame.index != lastDrawnIndex) {
++        lastDrawnIndex = frame.index;
++        return FF_ASCII_ANIM_REDRAW;
++    }
++
++    return FF_ASCII_ANIM_IDLE;
 +}
 diff --git a/src/logo/anim/anim.h b/src/logo/anim/anim.h
 new file mode 100644
-index 000000000..6e1369166
+index 000000000..489899fdf
 --- /dev/null
 +++ b/src/logo/anim/anim.h
-@@ -0,0 +1,32 @@
+@@ -0,0 +1,37 @@
 +#pragma once
 +
 +#include <stdbool.h>
@@ -182,6 +276,11 @@ index 000000000..6e1369166
 +// Draws the current frame, which is the first one until the dynamic loop
 +// starts driving playback.
 +void ffAsciiAnimPrint(void);
++
++// Called unconditionally by the dynamic loop. Returns REDRAW when the frame
++// changed, DONE when the configured loop count has elapsed, and IDLE for every
++// other logo type or when the frame did not change.
++FFAsciiAnimTick ffAsciiAnimTick(void);
 diff --git a/src/logo/logo.c b/src/logo/logo.c
 index 44d76ce0c..2a978d777 100644
 --- a/src/logo/logo.c
