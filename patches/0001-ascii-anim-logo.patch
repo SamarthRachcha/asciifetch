@@ -387,10 +387,10 @@ index aec544803..bb6682f68 100644
      uint32_t height;
 diff --git a/tests/anim.c b/tests/anim.c
 new file mode 100644
-index 000000000..e02cf9e38
+index 000000000..3292caad8
 --- /dev/null
 +++ b/tests/anim.c
-@@ -0,0 +1,36 @@
+@@ -0,0 +1,49 @@
 +#include "fastfetch.h"
 +#include "logo/anim/anim.h"
 +#include <stdio.h>
@@ -422,8 +422,21 @@ index 000000000..e02cf9e38
 +    VERIFY(ffAsciiAnimFrameAt(0.0 / 0.0, 10.0, 3, 0).index == 0);
 +}
 +
++static void testTickGuard(void) {
++    // Every non-anim logo type must be a no-op, or the dynamic loop would run
++    // the animation clock for spin/stills too.
++    instance.config.logo.type = FF_LOGO_TYPE_AUTO;
++    VERIFY(ffAsciiAnimTick() == FF_ASCII_ANIM_IDLE);
++
++    // An anim logo with no readable manifest has zero frames: stay IDLE.
++    instance.config.logo.type = FF_LOGO_TYPE_ASCII_ANIM;
++    ffStrbufInitStatic(&instance.config.logo.source, "/nonexistent/asciifetch-anim-test");
++    VERIFY(ffAsciiAnimTick() == FF_ASCII_ANIM_IDLE);
++}
++
 +int main(void) {
 +    testFrameAt();
++    testTickGuard();
 +    puts("anim: ok");
 +    return 0;
 +}
