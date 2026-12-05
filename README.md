@@ -45,7 +45,7 @@ asciifetch <INPUT> [options]
 
   -W, --width N           art width in character cells (default: auto)
   -H, --height N          art height in character cells
-      --fps N             playback fps (default: source fps, capped at 30)
+      --fps N             playback fps, 0.001-240 (default: source fps, capped at 30)
       --loop N            loops; 0 = infinite (default 0; images print once)
   -C, --color             truecolor output (the default)
   -g, --grayscale
@@ -83,7 +83,7 @@ is ignored until the next run.
 `asciifetch` can play frames two ways:
 
 - **native** — launch the patched `fastfetch-anim`, which owns a fastfetch
-  `--watch` loop and draws one pre-rendered `.ansi` file per tick. Best quality:
+  `--dynamic-interval` loop and draws one pre-rendered `.ansi` file per tick. Best quality:
   real fastfetch layout and information.
 - **compat** — composite art and stock fastfetch output side by side in Rust.
   Works with any fastfetch and is used automatically when the patched binary is
@@ -102,9 +102,10 @@ Resolution order for `auto`:
 ## Cache
 
 Rendered frames live in `$XDG_CACHE_HOME/asciifetch` (usually
-`~/.cache/asciifetch`), keyed by the input's path, size, mtime, and render
-options. Entries are swept least-recently-used at startup; the default cap is
-2 GiB. Only the `.ansi` frames and `manifest.json` are kept.
+`~/.cache/asciifetch`), keyed by the input's absolute path, size, mtime, render
+options, and the `ascii-image-converter`/`ffmpeg` versions. Entries are swept
+least-recently-used at startup (never the entry about to be used); the default
+cap is 2 GiB. Only the `.ansi` frames and `manifest.json` are kept.
 
 ```bash
 asciifetch --clear-cache example.mp4   # drop everything, then play

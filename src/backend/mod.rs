@@ -71,6 +71,11 @@ impl Backend {
                     .stderr(Stdio::inherit())
                     .spawn()
                     .with_context(|| format!("failed to run {}", fastfetch_anim.display()))?;
+                if manifest.fps > 0.0 {
+                    // Animated fastfetch enters the alternate screen and a
+                    // SIGKILL on user quit skips its own leave sequence.
+                    term.note_alternate_screen();
+                }
                 if let Some(status) = supervise(child, term, !opts.no_key_exit)? {
                     if !status.success() {
                         // A real SIGINT can reap the child before this loop

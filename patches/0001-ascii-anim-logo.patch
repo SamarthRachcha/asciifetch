@@ -94,10 +94,10 @@ index 7c3c45ce9..41eda2854 100644
          } else {
 diff --git a/src/logo/anim/anim.c b/src/logo/anim/anim.c
 new file mode 100644
-index 000000000..5d299d4eb
+index 000000000..d5479d551
 --- /dev/null
 +++ b/src/logo/anim/anim.c
-@@ -0,0 +1,149 @@
+@@ -0,0 +1,157 @@
 +#include "logo/anim/anim.h"
 +
 +#include "common/FFstrbuf.h"
@@ -205,6 +205,14 @@ index 000000000..5d299d4eb
 +            fprintf(stderr, "Logo (ascii-anim): no frames found in %s\n", instance.config.logo.source.chars);
 +        }
 +        return;
++    }
++
++    // The first frame is printed before the dynamic loop's first sleep. Start
++    // the clock here, not in the first tick, so frame 1 gets one frame period
++    // and a finite loop lasts exactly count * loops periods.
++    if (!started) {
++        startMs = ffTimeGetTick();
++        started = true;
 +    }
 +
 +    animPrintFrame(lastDrawnIndex + 1);

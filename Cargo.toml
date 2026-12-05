@@ -16,6 +16,9 @@ signal-hook = "0.4.6"
 tempfile = "3.27.0"
 unicode-width = "0.2.3"
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2.177"
+
 [dev-dependencies]
 filetime = "0.2.30"
 tempfile = "3.27.0"

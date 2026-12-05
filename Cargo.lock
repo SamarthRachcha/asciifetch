@@ -74,6 +74,7 @@ dependencies = [
  "crossterm",
  "dirs",
  "filetime",
+ "libc",
  "rayon",
  "serde",
  "serde_json",

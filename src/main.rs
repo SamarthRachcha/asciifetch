@@ -34,10 +34,14 @@ fn main() {
 
 /// Validate, probe, and play. The terminal guard lives here so it is dropped
 /// before `main` converts the result into an exit code.
-fn run(args: cli::Args) -> anyhow::Result<i32> {
+fn run(mut args: cli::Args) -> anyhow::Result<i32> {
     if !args.input.is_file() {
         bail!("input file not found: {}", args.input.display());
     }
+    // One identity per file: the cache key hashes an absolute path, so running
+    // from different working directories hits the same entry.
+    args.input = std::path::absolute(&args.input)
+        .with_context(|| format!("failed to resolve {}", args.input.display()))?;
     // Probe before touching the terminal so a corrupt input fails cleanly and
     // does not depend on stdout being a tty.
     let media = probe::probe(&args.input)?;
@@ -81,13 +85,20 @@ fn run_playback(
         braille: args.braille,
         map: args.map.clone(),
     };
-    let key = cache::key(&args.input, &render_opts.fingerprint())?;
+    // The cache key must change when either renderer tool changes, or an
+    // upgrade would keep serving frames made by the old version.
+    let (converter, ffmpeg) = render::tool_versions()?;
+    let fingerprint = format!(
+        "{};converter={converter};ffmpeg={ffmpeg}",
+        render_opts.fingerprint()
+    );
+    let key = cache::key(&args.input, &fingerprint)?;
 
     if args.clear_cache {
         cache::clear()?;
     }
     if !args.no_cache {
-        cache::sweep(args.cache_max_size)?;
+        cache::sweep(args.cache_max_size, Some(&key))?;
     }
 
     // Keeps a `--no-cache` staging directory alive for the whole run.
@@ -125,7 +136,7 @@ fn run_playback(
 
     let run_opts = RunOpts {
         // A zero interval would let the compat refresh gate spin every frame.
-        info_interval_ms: args.info_interval_ms.max(1),
+        info_interval_ms: u64::from(args.info_interval_ms.max(1)),
         passthrough: args
             .fastfetch_args
             .as_deref()

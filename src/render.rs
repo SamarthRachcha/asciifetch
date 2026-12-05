@@ -283,6 +283,17 @@ fn cleanup_pngs(dir: &Path) -> std::io::Result<()> {
     }
 }
 
+/// Versions of the tools whose output the cache depends on.
+///
+/// Part of the cache key: upgrading either tool must invalidate frames rendered
+/// by the old one.
+pub(crate) fn tool_versions() -> Result<(String, String)> {
+    Ok((
+        tool_version("ascii-image-converter", &["--version"])?,
+        tool_version("ffmpeg", &["-version"])?,
+    ))
+}
+
 /// First line of a tool's version banner, trimmed.
 fn tool_version(tool: &str, args: &[&str]) -> Result<String> {
     let output = Command::new(tool)
@@ -474,6 +485,51 @@ mod tests {
         let mut grayscale_colour = grayscale.clone();
         grayscale_colour.color = true;
         assert_eq!(grayscale.fingerprint(), grayscale_colour.fingerprint());
+    }
+
+    #[test]
+    fn tool_versions_are_non_empty() {
+        let (converter, ffmpeg) = tool_versions().unwrap();
+        assert!(!converter.is_empty(), "converter version was empty");
+        assert!(!ffmpeg.is_empty(), "ffmpeg version was empty");
+    }
+
+    #[test]
+    fn golden_first_frame_matches_the_committed_snapshot() {
+        // The snapshot pins the renderer's exact ANSI output. A different
+        // `ascii-image-converter` may legitimately shift colours or spacing,
+        // so the test only runs against the pinned version.
+        let (converter, _) = tool_versions().unwrap();
+        if !converter.contains("1.13.1") {
+            eprintln!("skipping golden frame test: ascii-image-converter is {converter}");
+            return;
+        }
+
+        let input = Path::new(env!("CARGO_MANIFEST_DIR")).join("example.mp4");
+        let media = MediaInfo {
+            kind: MediaKind::Still,
+            width: 2560,
+            height: 1080,
+            fps: 30.0,
+            duration_ms: 10_400,
+        };
+        let options = RenderOptions {
+            cols: 30,
+            rows: None,
+            fps: 0.0,
+            color: false,
+            grayscale: true,
+            braille: false,
+            map: None,
+        };
+        let staging = tempfile::tempdir().unwrap();
+        render_into(&input, &media, &options, staging.path()).unwrap();
+
+        let got = fs::read(staging.path().join("frames/000001.ansi")).unwrap();
+        let want =
+            fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/golden/example-frame.ansi"))
+                .unwrap();
+        assert_eq!(got, want, "first-frame ANSI output changed");
     }
 
     #[test]

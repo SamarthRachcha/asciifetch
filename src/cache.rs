@@ -32,7 +32,9 @@ pub fn root() -> PathBuf {
 }
 
 /// Cache key: 64 lowercase hex chars over the path, its length, its mtime and
-/// the render options. Changes to the file (even same-size rewrites) miss.
+/// the caller's fingerprint (render options plus tool versions). Changes to the
+/// file (even same-size rewrites) miss. The caller passes an absolute path so
+/// the same file has one identity regardless of the working directory.
 pub fn key(path: &Path, opts: &str) -> Result<String> {
     let meta = fs::metadata(path).with_context(|| format!("failed to stat {}", path.display()))?;
 
@@ -141,9 +143,10 @@ fn lookup_at(root: &Path, key: &str) -> Result<Option<Manifest>> {
 
 /// Publish a fully rendered staging directory as the entry for `key`.
 ///
-/// `staging` is consumed. The entry appears atomically: it is either absent,
-/// the previous complete entry, or the new complete entry — never a partial
-/// one that [`lookup`] would accept.
+/// `staging` is consumed. The entry is never observable as a partial one that
+/// [`lookup`] would accept. An existing entry for the same key is removed
+/// first, so a crash between that removal and the rename leaves no entry —
+/// self-healing on the next run, but not preserving the old frames.
 pub fn commit(key: &str, staging: &Path, manifest: &Manifest) -> Result<()> {
     commit_at(&root(), key, staging, manifest)
 }
@@ -249,13 +252,26 @@ fn touch_at(root: &Path, key: &str) -> Result<()> {
     };
 
     manifest.last_used_unix = now_unix();
-    // `fs::write` truncates and rewrites, which already bumps the mtime.
-    match write_manifest(&path, &manifest) {
+    match write_manifest_atomic(&path, &manifest) {
         Ok(()) => Ok(()),
         // The entry vanished underneath us: not an error for a best-effort
         // LRU refresh.
         Err(err) if is_not_found(&err) => Ok(()),
         Err(err) => Err(err),
+    }
+}
+
+/// Replace a manifest atomically so a concurrent `lookup` never reads a
+/// truncated file and evicts a live entry.
+fn write_manifest_atomic(path: &Path, manifest: &Manifest) -> Result<()> {
+    let tmp = path.with_file_name(format!("manifest.json.{}.tmp", std::process::id()));
+    write_manifest(&tmp, manifest)?;
+    match fs::rename(&tmp, path) {
+        Ok(()) => Ok(()),
+        Err(err) => {
+            let _ = fs::remove_file(&tmp);
+            Err(err).with_context(|| format!("failed to replace {}", path.display()))
+        }
     }
 }
 
@@ -269,16 +285,17 @@ fn is_not_found(err: &anyhow::Error) -> bool {
 }
 
 /// Delete least-recently-used entries until the cache fits in `max_bytes`.
-/// Returns the number of bytes freed.
-pub fn sweep(max_bytes: u64) -> Result<u64> {
-    sweep_at(&root(), max_bytes)
+/// Returns the number of bytes freed. `protect` names the entry about to be
+/// used, which must survive even if it is not the newest.
+pub fn sweep(max_bytes: u64, protect: Option<&str>) -> Result<u64> {
+    sweep_at(&root(), max_bytes, protect)
 }
 
 /// Partial entries are only transient during [`commit`]; anything this old was
 /// abandoned by a crashed or interrupted commit.
 const PARTIAL_MAX_AGE: Duration = Duration::from_secs(3600);
 
-fn sweep_at(root: &Path, max_bytes: u64) -> Result<u64> {
+fn sweep_at(root: &Path, max_bytes: u64, protect: Option<&str>) -> Result<u64> {
     struct Item {
         dir: PathBuf,
         size: u64,
@@ -345,9 +362,18 @@ fn sweep_at(root: &Path, max_bytes: u64) -> Result<u64> {
             break;
         }
         // Never delete the newest entry, even when it alone exceeds the cap:
-        // that would leave nothing to show.
+        // that would leave nothing to show. Likewise keep the entry this run
+        // is about to use.
         if index == newest {
             break;
+        }
+        let is_protected = protect.is_some_and(|key| {
+            item.dir
+                .file_name()
+                .is_some_and(|name| name == std::ffi::OsStr::new(key))
+        });
+        if is_protected {
+            continue;
         }
         match fs::remove_dir_all(&item.dir) {
             Ok(()) => {
@@ -498,7 +524,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         make_entry(dir.path(), "huge", 4096);
 
-        let freed = sweep_at(dir.path(), 100).unwrap();
+        let freed = sweep_at(dir.path(), 100, None).unwrap();
 
         assert_eq!(freed, 0, "the only entry must survive even over the cap");
         assert!(entry_dir_at(dir.path(), "huge").exists());
@@ -513,7 +539,7 @@ mod tests {
         std::fs::write(partial.join("frames/000001.ansi"), vec![b'x'; 4096]).unwrap();
 
         // Exactly the live entry's size: a counted partial would force an eviction.
-        let freed = sweep_at(dir.path(), 4098).unwrap();
+        let freed = sweep_at(dir.path(), 4098, None).unwrap();
 
         assert_eq!(freed, 0, "partial bytes must not count toward the total");
         assert!(entry_dir_at(dir.path(), "live").exists());
@@ -532,7 +558,7 @@ mod tests {
         std::fs::write(stale.join("frames/000001.ansi"), vec![b'x'; 4096]).unwrap();
         age_path(&stale, 7200);
 
-        let freed = sweep_at(dir.path(), u64::MAX).unwrap();
+        let freed = sweep_at(dir.path(), u64::MAX, None).unwrap();
 
         assert_eq!(freed, 0, "partial cleanup is not freed cache space");
         assert!(!stale.exists(), "abandoned partial must be removed");
@@ -550,7 +576,7 @@ mod tests {
         age_path(&orphan, 0);
 
         // One entry must go; `orphan` is the only candidate.
-        let freed = sweep_at(dir.path(), 5000).unwrap();
+        let freed = sweep_at(dir.path(), 5000, None).unwrap();
 
         assert_eq!(freed, 4096);
         assert!(!orphan.exists(), "manifest-less dir goes first");
@@ -563,7 +589,7 @@ mod tests {
         let stray = dir.path().join("stray.txt");
         std::fs::write(&stray, b"not an entry").unwrap();
 
-        let freed = sweep_at(dir.path(), 0).unwrap();
+        let freed = sweep_at(dir.path(), 0, None).unwrap();
 
         assert_eq!(freed, 0);
         assert!(stray.exists(), "non-directory children are not entries");
@@ -689,9 +715,31 @@ mod tests {
         filetime::set_file_mtime(&old, filetime::FileTime::from_system_time(t)).unwrap();
 
         // 4096-byte frame + 2-byte manifest per entry; only the oldest goes.
-        let removed = sweep_at(dir.path(), 7000).unwrap();
+        let removed = sweep_at(dir.path(), 7000, None).unwrap();
         assert_eq!(removed, 4098);
         assert!(!entry_dir_at(dir.path(), "old").exists());
+        assert!(entry_dir_at(dir.path(), "new").exists());
+    }
+
+    #[allow(deprecated)]
+    #[test]
+    fn sweep_keeps_the_entry_about_to_be_used() {
+        let dir = tempfile::tempdir().unwrap();
+        for (name, size) in [("old", 4096u64), ("new", 4096u64)] {
+            let p = entry_dir_at(dir.path(), name);
+            std::fs::create_dir_all(p.join("frames")).unwrap();
+            std::fs::write(p.join("frames/000001.ansi"), vec![b'x'; size as usize]).unwrap();
+            std::fs::write(p.join("manifest.json"), b"{}").unwrap();
+        }
+        let old = entry_dir_at(dir.path(), "old").join("manifest.json");
+        let t = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+        filetime::set_file_mtime(&old, filetime::FileTime::from_system_time(t)).unwrap();
+
+        // Over the cap, but `old` is the entry this run will use: keep it and
+        // give up on freeing rather than delete it.
+        let removed = sweep_at(dir.path(), 7000, Some("old")).unwrap();
+        assert_eq!(removed, 0);
+        assert!(entry_dir_at(dir.path(), "old").exists());
         assert!(entry_dir_at(dir.path(), "new").exists());
     }
 

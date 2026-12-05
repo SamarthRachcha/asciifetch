@@ -53,7 +53,7 @@ pub struct Args {
 
     /// System-info refresh period in milliseconds
     #[arg(long = "info-interval", value_name = "MS", default_value_t = 1000)]
-    pub info_interval_ms: u64,
+    pub info_interval_ms: u32,
 
     /// Extra fastfetch arguments, appended last (split on whitespace)
     #[arg(long, value_name = "ARGS", allow_hyphen_values = true)]
@@ -130,9 +130,12 @@ fn parse_fps(raw: &str) -> Result<f32, String> {
     let fps: f32 = raw
         .parse()
         .map_err(|_| format!("invalid fps `{raw}`: expected a number"))?;
-    if !fps.is_finite() || fps < 0.001 {
+    // 0.001 keeps `fps_label` from rounding to an invalid `fps=0` ffmpeg
+    // filter; 240 is the patched fastfetch's own upper bound, so a value it
+    // would reject never reaches a render.
+    if !fps.is_finite() || !(0.001..=240.0).contains(&fps) {
         return Err(format!(
-            "invalid fps `{raw}`: must be a number of at least 0.001"
+            "invalid fps `{raw}`: must be between 0.001 and 240"
         ));
     }
     Ok(fps)
@@ -171,6 +174,16 @@ mod tests {
         assert!(parse_fps("NaN").is_err());
         assert!(parse_fps("inf").is_err());
         assert!(parse_fps("fast").is_err());
+        assert!(parse_fps("240").is_ok());
+        assert!(parse_fps("240.5").is_err());
+    }
+
+    #[test]
+    fn info_interval_must_fit_fastfetchs_u32() {
+        assert!(
+            Args::try_parse_from(["asciifetch", "in.mp4", "--info-interval", "4294967296"])
+                .is_err()
+        );
     }
 
     #[test]

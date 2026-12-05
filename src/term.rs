@@ -67,6 +67,28 @@ fn map_key(code: KeyCode, modifiers: KeyModifiers) -> Option<Key> {
     }
 }
 
+/// Keep the tty's output post-processing on after raw mode.
+///
+/// `cfmakeraw` clears `OPOST`, so the kernel stops turning LF into CRLF. The
+/// native backend hands the tty to fastfetch, which writes bare LF and relies
+/// on that translation; without it every line starts where the previous one
+/// ended. Input stays raw (no canonical mode, no echo, no ISIG), so key
+/// polling and Ctrl-C-as-a-byte still work.
+#[cfg(unix)]
+fn keep_output_processing() {
+    // SAFETY: `termios` is plain data; both calls take a valid fd and pointer.
+    unsafe {
+        let mut term: libc::termios = std::mem::zeroed();
+        if libc::tcgetattr(libc::STDIN_FILENO, &mut term) == 0 {
+            term.c_oflag |= libc::OPOST;
+            let _ = libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &term);
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn keep_output_processing() {}
+
 /// Owns the tty: raw mode, hidden cursor, and the shared signal flag.
 pub struct Terminal {
     keys: Box<dyn KeySource>,
@@ -74,6 +96,9 @@ pub struct Terminal {
     raw: bool,
     hidden: bool,
     entered: bool,
+    /// Set when a child (the native backend) may have enabled the alternate
+    /// screen. A SIGKILLed child cannot leave it, so `restore` must.
+    alt_screen: bool,
 }
 
 impl Terminal {
@@ -95,6 +120,7 @@ impl Terminal {
             .context("failed to install SIGTERM handler")?;
 
         terminal::enable_raw_mode().context("failed to enable raw mode")?;
+        keep_output_processing();
 
         let mut term = Terminal {
             keys: Box::new(CrosstermKeys),
@@ -102,6 +128,7 @@ impl Terminal {
             raw: true,
             hidden: true,
             entered: true,
+            alt_screen: false,
         };
 
         if let Err(err) = execute!(io::stdout(), cursor::Hide).and_then(|_| io::stdout().flush()) {
@@ -146,6 +173,14 @@ impl Terminal {
         self.interrupted.load(Ordering::SeqCst)
     }
 
+    /// Record that a child may be using the alternate screen.
+    ///
+    /// The native backend SIGKILLs fastfetch on a user quit, so fastfetch never
+    /// runs its own `?1049l`. Restoration is the supervisor's job.
+    pub fn note_alternate_screen(&mut self) {
+        self.alt_screen = true;
+    }
+
     /// Move to the home position and clear from the cursor to the end.
     pub fn compose_ready(&mut self) -> anyhow::Result<()> {
         let mut out = io::stdout();
@@ -171,6 +206,12 @@ impl Terminal {
         }
 
         let mut out = io::stdout();
+        if self.alt_screen {
+            self.alt_screen = false;
+            // Leave the alternate buffer before clearing, so `\x1b[J` applies
+            // to the restored normal screen.
+            let _ = out.write_all(b"\x1b[?1049l");
+        }
         let _ = out.write_all(b"\x1b[J");
         let _ = out.flush();
 
@@ -197,6 +238,7 @@ impl Terminal {
             raw: false,
             hidden: false,
             entered: false,
+            alt_screen: false,
         }
     }
 }

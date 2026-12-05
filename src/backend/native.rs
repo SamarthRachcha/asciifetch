@@ -28,9 +28,11 @@ pub fn args(
     // A still has no timer: omitting --dynamic-interval makes fastfetch print
     // the single frame once and exit instead of entering its dynamic loop.
     if manifest.fps > 0.0 {
-        let interval = (1000.0 / f64::from(manifest.fps)).round() as u64;
+        // The design pins `ceil(1000/fps)` so the loop never runs faster than
+        // the frame rate; the elapsed-time tick drops frames if it runs slower.
+        let interval = (1000.0 / f64::from(manifest.fps)).ceil() as u64;
         args.push("--dynamic-interval".to_string());
-        args.push(interval.max(16).to_string());
+        args.push(interval.max(1).to_string());
     }
 
     args.push("--logo-ascii-anim-info-interval".to_string());
