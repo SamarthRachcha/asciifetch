@@ -50,13 +50,15 @@ pub fn frame_at(elapsed_ms: u64, fps: f32, count: u32, loops: u32) -> Option<u32
 /// Build the stock-fastfetch command that prints info only.
 ///
 /// fastfetch drops colour when stdout is not a tty; `--pipe false` keeps it,
-/// so it is only added when the caller wants colour.
-pub fn info_command(fastfetch: &Path, color: bool) -> Command {
+/// so it is only added when the caller wants colour. `passthrough` is appended
+/// last, so user flags win over the generated ones.
+pub fn info_command(fastfetch: &Path, color: bool, passthrough: &[String]) -> Command {
     let mut cmd = Command::new(fastfetch);
     cmd.arg("-l").arg("none");
     if color {
         cmd.arg("--pipe").arg("false");
     }
+    cmd.args(passthrough);
     cmd
 }
 
@@ -101,10 +103,12 @@ mod tests {
                 .map(|a| a.to_string_lossy().into_owned())
                 .collect()
         };
-        let colour = info_command(ff, true);
+        let colour = info_command(ff, true, &[]);
         assert_eq!(args(&colour), ["-l", "none", "--pipe", "false"]);
-        let plain = info_command(ff, false);
+        let plain = info_command(ff, false, &[]);
         assert_eq!(args(&plain), ["-l", "none"]);
+        let passthrough = info_command(ff, false, &["--logo".into(), "none".into()]);
+        assert_eq!(args(&passthrough), ["-l", "none", "--logo", "none"]);
     }
 
     #[test]

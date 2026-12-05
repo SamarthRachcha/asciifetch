@@ -52,7 +52,7 @@ pub struct Args {
     pub braille: bool,
 
     /// System-info refresh period in milliseconds
-    #[arg(long, value_name = "MS", default_value_t = 1000)]
+    #[arg(long = "info-interval", value_name = "MS", default_value_t = 1000)]
     pub info_interval_ms: u64,
 
     /// Extra fastfetch arguments, appended last (split on whitespace)
@@ -130,8 +130,10 @@ fn parse_fps(raw: &str) -> Result<f32, String> {
     let fps: f32 = raw
         .parse()
         .map_err(|_| format!("invalid fps `{raw}`: expected a number"))?;
-    if !fps.is_finite() || fps <= 0.0 {
-        return Err(format!("invalid fps `{raw}`: must be a positive number"));
+    if !fps.is_finite() || fps < 0.001 {
+        return Err(format!(
+            "invalid fps `{raw}`: must be a number of at least 0.001"
+        ));
     }
     Ok(fps)
 }
@@ -164,10 +166,63 @@ mod tests {
     fn fps_must_be_positive_and_finite() {
         assert_eq!(parse_fps("29.97").unwrap(), 29.97);
         assert!(parse_fps("0").is_err());
+        assert!(parse_fps("0.0001").is_err());
         assert!(parse_fps("-5").is_err());
         assert!(parse_fps("NaN").is_err());
         assert!(parse_fps("inf").is_err());
         assert!(parse_fps("fast").is_err());
+    }
+
+    #[test]
+    fn every_documented_flag_parses() {
+        let args = Args::try_parse_from([
+            "asciifetch",
+            "in.mp4",
+            "-W",
+            "40",
+            "-H",
+            "20",
+            "--fps",
+            "12.5",
+            "--loop",
+            "2",
+            "-C",
+            "-g",
+            "-m",
+            " .#@",
+            "-b",
+            "--info-interval",
+            "500",
+            "--fastfetch-args",
+            "--pipe true",
+            "--backend",
+            "native",
+            "--no-key-exit",
+            "--no-cache",
+            "--clear-cache",
+            "--cache-max-size",
+            "512M",
+            "--no-fetch",
+        ])
+        .unwrap();
+        assert_eq!(args.width, Some(40));
+        assert_eq!(args.height, Some(20));
+        assert_eq!(args.fps, Some(12.5));
+        assert_eq!(args.loops, 2);
+        assert!(args.color && args.grayscale && args.braille);
+        assert_eq!(args.map.as_deref(), Some(" .#@"));
+        assert_eq!(args.info_interval_ms, 500);
+        assert_eq!(args.fastfetch_args.as_deref(), Some("--pipe true"));
+        assert_eq!(args.backend, crate::backend::BackendChoice::Native);
+        assert!(args.no_key_exit && args.no_cache && args.clear_cache && args.no_fetch);
+        assert_eq!(args.cache_max_size, 512 * 1024 * 1024);
+    }
+
+    #[test]
+    fn info_interval_is_not_the_derived_ms_name() {
+        assert!(
+            Args::try_parse_from(["asciifetch", "in.mp4", "--info-interval-ms", "500"]).is_err()
+        );
     }
 
     #[test]

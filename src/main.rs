@@ -20,8 +20,13 @@ fn main() {
     match run(args) {
         Ok(code) => std::process::exit(code),
         Err(err) => {
-            // One line only: `{:#}` joins the anyhow context chain with `: `.
-            eprintln!("asciifetch: {err:#}");
+            // One line only: children such as ffmpeg put whole logs in their
+            // stderr, so collapse every whitespace run before printing.
+            let message = format!("{err:#}")
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ");
+            eprintln!("asciifetch: {message}");
             std::process::exit(1);
         }
     }
@@ -57,7 +62,12 @@ fn run_playback(
     // animated inputs. Animated fps defaults to the source rate capped at 30.
     let (fps, loops) = match media.kind {
         MediaKind::Still => (0.0, 1),
-        MediaKind::Animated => (args.fps.unwrap_or(media.fps.min(30.0)), args.loops),
+        // The renderer labels fps with three decimals; a source rate that
+        // rounds to zero would produce an invalid `fps=0` ffmpeg filter.
+        MediaKind::Animated => (
+            args.fps.unwrap_or(media.fps.min(30.0)).max(0.001),
+            args.loops,
+        ),
     };
 
     let render_opts = RenderOptions {

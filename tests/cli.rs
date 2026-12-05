@@ -5,19 +5,35 @@ fn bin() -> Command {
 }
 
 #[test]
-fn help_lists_the_input_argument() {
+fn help_lists_every_documented_flag() {
     let out = bin().arg("--help").output().unwrap();
     assert!(out.status.success());
     let s = String::from_utf8_lossy(&out.stdout);
     assert!(s.contains("INPUT"), "help did not mention INPUT:\n{s}");
+    for flag in [
+        "-W, --width",
+        "-H, --height",
+        "--fps",
+        "--loop <",
+        "-C, --color",
+        "-g, --grayscale",
+        "-m, --map",
+        "-b, --braille",
+        "--info-interval <",
+        "--fastfetch-args",
+        "--backend",
+        "--no-key-exit",
+        "--no-cache",
+        "--clear-cache",
+        "--cache-max-size",
+        "--no-fetch",
+        "-v, --version",
+    ] {
+        assert!(s.contains(flag), "help did not mention `{flag}`:\n{s}");
+    }
     assert!(
-        s.contains("--backend"),
-        "help did not mention --backend:\n{s}"
-    );
-    assert!(s.contains("--loop"), "help did not mention --loop:\n{s}");
-    assert!(
-        s.contains("--cache-max-size"),
-        "help did not mention --cache-max-size:\n{s}"
+        !s.contains("--info-interval-ms"),
+        "the derived field name leaked into the flag surface:\n{s}"
     );
 }
 
@@ -36,11 +52,12 @@ fn version_exits_zero() {
 fn missing_file_exits_one_with_a_message() {
     let out = bin().arg("/nonexistent/nope.mp4").output().unwrap();
     assert_eq!(out.status.code(), Some(1));
+    let err = String::from_utf8_lossy(&out.stderr);
     assert!(
-        String::from_utf8_lossy(&out.stderr).contains("nope.mp4"),
-        "stderr did not name the missing file: {}",
-        String::from_utf8_lossy(&out.stderr)
+        err.contains("nope.mp4"),
+        "stderr did not name the missing file: {err}"
     );
+    assert_eq!(err.lines().count(), 1, "expected exactly one line: {err}");
 }
 
 #[test]
@@ -51,10 +68,18 @@ fn a_corrupt_input_fails_cleanly() {
     let out = bin().arg(&bad).output().unwrap();
     assert_eq!(out.status.code(), Some(1));
     let err = String::from_utf8_lossy(&out.stderr);
+    // The failure must come from probing, not from the tty guard: with piped
+    // output a tty error would otherwise make this test pass for the wrong
+    // reason even if the probe ran after `Terminal::enter`.
     assert!(
-        err.lines().count() <= 3,
-        "expected a short error, got: {err}"
+        err.contains("ffprobe"),
+        "expected a probe failure naming ffprobe: {err}"
     );
+    assert!(
+        !err.contains("interactive terminal"),
+        "the input was never probed: {err}"
+    );
+    assert_eq!(err.lines().count(), 1, "expected exactly one line: {err}");
 }
 
 #[test]
@@ -68,4 +93,22 @@ fn an_invalid_cache_size_is_a_usage_error() {
         Some(2),
         "clap should reject the size before running"
     );
+}
+
+#[test]
+fn info_interval_is_the_documented_name() {
+    // A valid booleans-only invocation would still fail on the missing file,
+    // which is enough to prove parsing succeeded.
+    let out = bin()
+        .args(["--info-interval", "500", "/nonexistent/nope.mp4"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("nope.mp4"));
+
+    let out = bin()
+        .args(["--info-interval-ms", "500", "/nonexistent/nope.mp4"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
 }

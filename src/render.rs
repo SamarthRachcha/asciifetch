@@ -52,12 +52,15 @@ impl RenderOptions {
             Some(map) => format!("{}:{map}", map.len()),
             None => "-".to_string(),
         };
+        // Precedence means `color` only changes the bytes when no other art
+        // mode is set, so `-C -g` and `-g` must share a cache entry.
+        let color = self.color && !self.grayscale && !self.braille && self.map.is_none();
         format!(
             "asciifetch-render-v1;cols={};rows={};fps={};color={};grayscale={};braille={};map={}",
             self.cols,
             rows,
             fps_label(self.fps),
-            u8::from(self.color),
+            u8::from(color),
             u8::from(self.grayscale),
             u8::from(self.braille),
             map,
@@ -461,6 +464,16 @@ mod tests {
         let mut o = opts(40);
         o.map = Some(" .#@".into());
         assert_ne!(base, o.fingerprint());
+    }
+
+    #[test]
+    fn fingerprint_ignores_overridden_colour() {
+        let mut grayscale = opts(40);
+        grayscale.grayscale = true;
+        grayscale.color = false;
+        let mut grayscale_colour = grayscale.clone();
+        grayscale_colour.color = true;
+        assert_eq!(grayscale.fingerprint(), grayscale_colour.fingerprint());
     }
 
     #[test]

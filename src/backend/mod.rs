@@ -73,6 +73,11 @@ impl Backend {
                     .with_context(|| format!("failed to run {}", fastfetch_anim.display()))?;
                 if let Some(status) = supervise(child, term, !opts.no_key_exit)? {
                     if !status.success() {
+                        // A real SIGINT can reap the child before this loop
+                        // observes the flag; report the signal, not a failure.
+                        if term.interrupted() {
+                            return Ok(());
+                        }
                         anyhow::bail!("fastfetch exited with {status}");
                     }
                     if manifest.fps > 0.0 {
@@ -86,7 +91,7 @@ impl Backend {
                     let info = if opts.no_fetch {
                         Vec::new()
                     } else {
-                        capture_info(fastfetch)?
+                        capture_info(fastfetch, &opts.passthrough)?
                     };
                     let index = compat::frame_at(0, manifest.fps, manifest.frame_count, opts.loops)
                         .unwrap_or(0);
@@ -124,7 +129,7 @@ fn run_compat_animated(
         let iteration_start = Instant::now();
 
         let quit = if opts.no_key_exit {
-            term.interrupted()
+            term.should_quit_ctrl_c_only()?
         } else {
             term.should_quit()?
         };
@@ -150,7 +155,7 @@ fn run_compat_animated(
                 }
             };
             if refresh {
-                info = capture_info(fastfetch)?;
+                info = capture_info(fastfetch, &opts.passthrough)?;
                 last_refresh = Some(iteration_start);
             }
         }
@@ -214,7 +219,7 @@ fn build_final_lines(
     let info = if opts.no_fetch {
         Vec::new()
     } else {
-        capture_info(fastfetch_anim)?
+        capture_info(fastfetch_anim, &opts.passthrough)?
     };
     Ok(compose_final(&art, &info))
 }
@@ -233,8 +238,8 @@ fn final_frame_index(frame_count: u32) -> Option<u32> {
 ///
 /// Failures are errors: silently showing an empty column would hide a broken
 /// `fastfetch` install.
-fn capture_info(fastfetch: &Path) -> anyhow::Result<Vec<String>> {
-    let output = compat::info_command(fastfetch, compat::color_enabled())
+fn capture_info(fastfetch: &Path, passthrough: &[String]) -> anyhow::Result<Vec<String>> {
+    let output = compat::info_command(fastfetch, compat::color_enabled(), passthrough)
         .output()
         .with_context(|| format!("failed to run {}", fastfetch.display()))?;
     if !output.status.success() {
@@ -340,13 +345,13 @@ pub fn resolve(
 pub fn supervise(
     mut child: Child,
     term: &mut Terminal,
-    quit_on_key: bool,
+    accept_any_key: bool,
 ) -> anyhow::Result<Option<ExitStatus>> {
     loop {
-        let quit = if quit_on_key {
+        let quit = if accept_any_key {
             term.should_quit()
         } else {
-            Ok(term.interrupted())
+            term.should_quit_ctrl_c_only()
         };
         let quit = match quit {
             Ok(quit) => quit,

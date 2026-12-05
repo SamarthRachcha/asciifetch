@@ -125,6 +125,17 @@ impl Terminal {
         Ok(self.keys.poll(0)?.is_some())
     }
 
+    /// Like [`Terminal::should_quit`], but only Ctrl-C stops playback.
+    ///
+    /// `--no-key-exit` uses this: stray keypresses are ignored, while the
+    /// Ctrl-C the documentation promises still works.
+    pub fn should_quit_ctrl_c_only(&mut self) -> anyhow::Result<bool> {
+        if self.interrupted.load(Ordering::SeqCst) {
+            return Ok(true);
+        }
+        Ok(matches!(self.keys.poll(0)?, Some(Key::CtrlC)))
+    }
+
     /// True only when a real SIGINT/SIGTERM arrived (used to choose exit code 130).
     ///
     /// Raw mode clears `ISIG`, so a terminal Ctrl-C arrives as `Key::CtrlC` and
@@ -281,6 +292,20 @@ mod tests {
         assert!(!t.should_quit().unwrap());
         assert!(t.should_quit().unwrap());
         assert!(!t.interrupted());
+    }
+
+    #[test]
+    fn ctrl_c_only_mode_ignores_other_keys() {
+        let mut t = Terminal::with_source(Box::new(FakeKeys::new(vec![
+            Some(Key::Char('q')),
+            Some(Key::Other),
+            None,
+            Some(Key::CtrlC),
+        ])));
+        assert!(!t.should_quit_ctrl_c_only().unwrap());
+        assert!(!t.should_quit_ctrl_c_only().unwrap());
+        assert!(!t.should_quit_ctrl_c_only().unwrap());
+        assert!(t.should_quit_ctrl_c_only().unwrap());
     }
 
     #[test]
