@@ -5,6 +5,8 @@ mod cli;
 mod manifest;
 mod probe;
 mod render;
+#[allow(dead_code)] // wired into main from Task 9; drop this attribute then.
+mod strip;
 mod term;
 #[allow(dead_code)] // wired into strip mode from Task 9; drop this attribute then.
 mod tty;

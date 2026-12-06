@@ -1,0 +1,132 @@
+//! Layout arithmetic for the bottom strip.
+//!
+//! All functions are pure: the caller supplies the terminal size and the art
+//! size, and gets back numbers, so the whole layout is unit-testable without
+//! a terminal.
+
+use anyhow::bail;
+
+/// How many rows the bottom strip should occupy.
+///
+/// Defaults to half the screen (at least four rows) and is clamped so at least
+/// two rows remain above it for the shell. Screens shorter than five rows are
+/// refused.
+pub fn strip_rows(rows: u16, requested: Option<u16>) -> anyhow::Result<u16> {
+    if rows < 5 {
+        bail!("the terminal is too short for a strip (needs at least 5 rows)");
+    }
+    if let Some(n) = requested
+        && n < 3
+    {
+        bail!("--strip-rows must be at least 3");
+    }
+    let n = requested.unwrap_or((rows / 2).max(4));
+    Ok(n.min(rows - 2))
+}
+
+/// Target art width for the strip: the screen width minus a small margin,
+/// rounded to a multiple of five, clamped to `20..=160`, never wider than the
+/// screen.
+pub fn strip_cols(cols: u16) -> u16 {
+    ((cols.saturating_sub(4) + 2) / 5 * 5)
+        .clamp(20, 160)
+        .min(cols)
+}
+
+/// Whether the art should be sized by width or by a height cap.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Fit {
+    /// Width binds; let the converter preserve aspect with `-W`.
+    Width,
+    /// The strip's height binds; cap it with `-H`.
+    Height { cap: u16 },
+}
+
+/// Decide how to fit a source of `src_w`×`src_h` into `cols` cells and a strip
+/// of `cap` rows.
+///
+/// Terminal cells are roughly twice as tall as they are wide, so the natural
+/// row count for a width-bound render is `cols * src_h / (2 * src_w)`; aspect
+/// is never distorted.
+pub fn fit(src_w: u32, src_h: u32, cols: u16, cap: u16) -> Fit {
+    let w = u64::from(src_w.max(1));
+    let h = u64::from(src_h.max(1));
+    let natural = u64::from(cols) * h / (2 * w);
+    if natural <= u64::from(cap) {
+        Fit::Width
+    } else {
+        Fit::Height { cap }
+    }
+}
+
+/// Where the art sits inside the strip.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Layout {
+    /// Rows of padding above the art, inside the strip.
+    pub top: u16,
+    /// Columns of padding to the left of the art.
+    pub left: u16,
+}
+
+/// Centre `art_rows`×`art_cols` inside a `strip`-row, `cols`-wide strip.
+pub fn layout(strip: u16, cols: u16, art_rows: u16, art_cols: u16) -> Layout {
+    Layout {
+        top: strip.saturating_sub(art_rows) / 2,
+        left: cols.saturating_sub(art_cols) / 2,
+    }
+}
+
+/// The frame playing at `elapsed_ms` for a `fps` animation.
+pub fn frame_index(elapsed_ms: u64, fps: f32) -> u64 {
+    ((elapsed_ms as f64 * f64::from(fps.max(0.0))) / 1000.0).floor() as u64
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn strip_height_defaults_to_half_and_clamps() {
+        assert_eq!(strip_rows(24, None).unwrap(), 12);
+        assert_eq!(strip_rows(9, None).unwrap(), 4);
+        assert_eq!(strip_rows(7, None).unwrap(), 4);
+        assert_eq!(strip_rows(5, None).unwrap(), 3);
+        assert!(strip_rows(4, None).is_err());
+        assert_eq!(strip_rows(24, Some(20)).unwrap(), 20);
+        assert_eq!(strip_rows(10, Some(50)).unwrap(), 8);
+        assert!(strip_rows(24, Some(2)).is_err());
+    }
+
+    #[test]
+    fn strip_width_rounds_and_clamps() {
+        assert_eq!(strip_cols(80), 75);
+        assert_eq!(strip_cols(100), 95);
+        assert_eq!(strip_cols(30), 25);
+        assert_eq!(strip_cols(20), 20);
+        assert_eq!(strip_cols(10), 10);
+        assert_eq!(strip_cols(200), 160);
+    }
+
+    #[test]
+    fn fit_preserves_aspect_and_prefers_height_when_needed() {
+        // 16:9 at 80 cells would be 16 rows; a 12-row strip binds.
+        assert_eq!(fit(2560, 1080, 80, 12), Fit::Height { cap: 12 });
+        // A wide panorama at 100 cells is only 5 rows: width binds.
+        assert_eq!(fit(1000, 100, 100, 12), Fit::Width);
+    }
+
+    #[test]
+    fn layout_centres_within_the_strip() {
+        assert_eq!(layout(12, 80, 6, 40), Layout { top: 3, left: 20 });
+        assert_eq!(layout(12, 80, 12, 80), Layout { top: 0, left: 0 });
+    }
+
+    #[test]
+    fn frame_index_is_floor_of_elapsed_times_fps() {
+        assert_eq!(frame_index(0, 30.0), 0);
+        assert_eq!(frame_index(33, 30.0), 0);
+        assert_eq!(frame_index(34, 30.0), 1);
+        assert_eq!(frame_index(1000, 30.0), 30);
+        assert_eq!(frame_index(500, 2.0), 1);
+    }
+}
