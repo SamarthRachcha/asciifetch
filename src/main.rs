@@ -103,7 +103,7 @@ fn run_playback(
         cache::clear()?;
     }
     if !args.no_cache {
-        cache::sweep(args.cache_max_size, Some(&key))?;
+        cache::sweep(args.cache_max_size, &[key.as_str()])?;
     }
 
     // Keeps a `--no-cache` staging directory alive for the whole run.

@@ -285,9 +285,10 @@ fn is_not_found(err: &anyhow::Error) -> bool {
 }
 
 /// Delete least-recently-used entries until the cache fits in `max_bytes`.
-/// Returns the number of bytes freed. `protect` names the entry about to be
-/// used, which must survive even if it is not the newest.
-pub fn sweep(max_bytes: u64, protect: Option<&str>) -> Result<u64> {
+/// Returns the number of bytes freed. `protect` names the entries in use (the
+/// one about to be used plus any a live painter is playing); they must survive
+/// even if they are not the newest.
+pub fn sweep(max_bytes: u64, protect: &[&str]) -> Result<u64> {
     sweep_at(&root(), max_bytes, protect)
 }
 
@@ -295,7 +296,7 @@ pub fn sweep(max_bytes: u64, protect: Option<&str>) -> Result<u64> {
 /// abandoned by a crashed or interrupted commit.
 const PARTIAL_MAX_AGE: Duration = Duration::from_secs(3600);
 
-fn sweep_at(root: &Path, max_bytes: u64, protect: Option<&str>) -> Result<u64> {
+fn sweep_at(root: &Path, max_bytes: u64, protect: &[&str]) -> Result<u64> {
     struct Item {
         dir: PathBuf,
         size: u64,
@@ -367,7 +368,7 @@ fn sweep_at(root: &Path, max_bytes: u64, protect: Option<&str>) -> Result<u64> {
         if index == newest {
             break;
         }
-        let is_protected = protect.is_some_and(|key| {
+        let is_protected = protect.iter().any(|key| {
             item.dir
                 .file_name()
                 .is_some_and(|name| name == std::ffi::OsStr::new(key))
@@ -524,7 +525,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         make_entry(dir.path(), "huge", 4096);
 
-        let freed = sweep_at(dir.path(), 100, None).unwrap();
+        let freed = sweep_at(dir.path(), 100, &[]).unwrap();
 
         assert_eq!(freed, 0, "the only entry must survive even over the cap");
         assert!(entry_dir_at(dir.path(), "huge").exists());
@@ -539,7 +540,7 @@ mod tests {
         std::fs::write(partial.join("frames/000001.ansi"), vec![b'x'; 4096]).unwrap();
 
         // Exactly the live entry's size: a counted partial would force an eviction.
-        let freed = sweep_at(dir.path(), 4098, None).unwrap();
+        let freed = sweep_at(dir.path(), 4098, &[]).unwrap();
 
         assert_eq!(freed, 0, "partial bytes must not count toward the total");
         assert!(entry_dir_at(dir.path(), "live").exists());
@@ -558,7 +559,7 @@ mod tests {
         std::fs::write(stale.join("frames/000001.ansi"), vec![b'x'; 4096]).unwrap();
         age_path(&stale, 7200);
 
-        let freed = sweep_at(dir.path(), u64::MAX, None).unwrap();
+        let freed = sweep_at(dir.path(), u64::MAX, &[]).unwrap();
 
         assert_eq!(freed, 0, "partial cleanup is not freed cache space");
         assert!(!stale.exists(), "abandoned partial must be removed");
@@ -576,7 +577,7 @@ mod tests {
         age_path(&orphan, 0);
 
         // One entry must go; `orphan` is the only candidate.
-        let freed = sweep_at(dir.path(), 5000, None).unwrap();
+        let freed = sweep_at(dir.path(), 5000, &[]).unwrap();
 
         assert_eq!(freed, 4096);
         assert!(!orphan.exists(), "manifest-less dir goes first");
@@ -589,7 +590,7 @@ mod tests {
         let stray = dir.path().join("stray.txt");
         std::fs::write(&stray, b"not an entry").unwrap();
 
-        let freed = sweep_at(dir.path(), 0, None).unwrap();
+        let freed = sweep_at(dir.path(), 0, &[]).unwrap();
 
         assert_eq!(freed, 0);
         assert!(stray.exists(), "non-directory children are not entries");
@@ -715,7 +716,7 @@ mod tests {
         filetime::set_file_mtime(&old, filetime::FileTime::from_system_time(t)).unwrap();
 
         // 4096-byte frame + 2-byte manifest per entry; only the oldest goes.
-        let removed = sweep_at(dir.path(), 7000, None).unwrap();
+        let removed = sweep_at(dir.path(), 7000, &[]).unwrap();
         assert_eq!(removed, 4098);
         assert!(!entry_dir_at(dir.path(), "old").exists());
         assert!(entry_dir_at(dir.path(), "new").exists());
@@ -737,10 +738,39 @@ mod tests {
 
         // Over the cap, but `old` is the entry this run will use: keep it and
         // give up on freeing rather than delete it.
-        let removed = sweep_at(dir.path(), 7000, Some("old")).unwrap();
+        let removed = sweep_at(dir.path(), 7000, &["old"]).unwrap();
         assert_eq!(removed, 0);
         assert!(entry_dir_at(dir.path(), "old").exists());
         assert!(entry_dir_at(dir.path(), "new").exists());
+    }
+
+    #[allow(deprecated)]
+    #[test]
+    fn sweep_keeps_every_protected_key() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["old", "mid", "new"] {
+            let p = entry_dir_at(dir.path(), name);
+            std::fs::create_dir_all(p.join("frames")).unwrap();
+            std::fs::write(p.join("frames/000001.ansi"), vec![b'x'; 4096]).unwrap();
+            std::fs::write(p.join("manifest.json"), b"{}").unwrap();
+        }
+        // old is oldest, mid next, new is newest
+        for (name, age) in [("old", 7200u64), ("mid", 3600u64)] {
+            let manifest = entry_dir_at(dir.path(), name).join("manifest.json");
+            let t = std::time::SystemTime::now() - std::time::Duration::from_secs(age);
+            filetime::set_file_mtime(&manifest, filetime::FileTime::from_system_time(t)).unwrap();
+        }
+
+        // Three 4098-byte entries, cap below the total: both older entries would
+        // normally be evicted, but every protected key survives.
+        let removed = sweep_at(dir.path(), 8000, &["old", "mid"]).unwrap();
+        assert_eq!(removed, 0);
+        for name in ["old", "mid", "new"] {
+            assert!(
+                entry_dir_at(dir.path(), name).exists(),
+                "{name} was evicted"
+            );
+        }
     }
 
     #[test]
