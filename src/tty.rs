@@ -1,0 +1,81 @@
+//! Thin wrappers over the tty ioctls the strip mode needs.
+//!
+//! Everything here reports "no tty" as an error rather than panicking, so a
+//! caller can refuse gracefully outside an interactive terminal.
+
+use std::ffi::CStr;
+use std::io;
+use std::os::unix::ffi::OsStrExt;
+use std::path::PathBuf;
+
+/// Whether `fd` refers to a terminal.
+pub fn is_tty(fd: i32) -> bool {
+    // SAFETY: `isatty` only inspects the descriptor.
+    unsafe { libc::isatty(fd) == 1 }
+}
+
+/// The terminal's `(columns, rows)`, refusing a zero-sized report.
+pub fn size(fd: i32) -> io::Result<(u16, u16)> {
+    // SAFETY: a zeroed `winsize` is a valid out-parameter for TIOCGWINSZ.
+    let mut ws: libc::winsize = unsafe { std::mem::zeroed() };
+    // SAFETY: `ws` is valid for writes for the duration of the call.
+    let rc = unsafe { libc::ioctl(fd, libc::TIOCGWINSZ, &mut ws) };
+    if rc == -1 {
+        return Err(io::Error::last_os_error());
+    }
+    if ws.ws_col == 0 || ws.ws_row == 0 {
+        return Err(io::Error::other("tty reports a zero size"));
+    }
+    Ok((ws.ws_col, ws.ws_row))
+}
+
+/// The device path of the terminal behind `fd`, such as `/dev/pts/3`.
+pub fn name(fd: i32) -> io::Result<PathBuf> {
+    let mut buf = [0 as libc::c_char; 128];
+    // SAFETY: `buf` is a valid, writable array and its length is passed.
+    let rc = unsafe { libc::ttyname_r(fd, buf.as_mut_ptr(), buf.len()) };
+    if rc != 0 {
+        return Err(io::Error::from_raw_os_error(rc));
+    }
+    // SAFETY: on success ttyname_r wrote a NUL-terminated string into `buf`.
+    let name = unsafe { CStr::from_ptr(buf.as_ptr()) };
+    Ok(PathBuf::from(std::ffi::OsStr::from_bytes(name.to_bytes())))
+}
+
+/// The process group that currently owns the terminal's foreground.
+pub fn foreground_pgrp(fd: i32) -> io::Result<i32> {
+    // SAFETY: `tcgetpgrp` only reads kernel state for the descriptor.
+    let pgrp = unsafe { libc::tcgetpgrp(fd) };
+    if pgrp == -1 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(pgrp)
+    }
+}
+
+/// Our own process group id.
+pub fn process_group() -> i32 {
+    // SAFETY: `getpgrp` has no preconditions and cannot fail.
+    unsafe { libc::getpgrp() }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::fd::AsRawFd;
+
+    #[test]
+    fn a_char_device_that_is_not_a_tty_is_rejected() {
+        let f = std::fs::File::open("/dev/null").unwrap();
+        let fd = f.as_raw_fd();
+        assert!(!is_tty(fd));
+        assert!(size(fd).is_err());
+        assert!(name(fd).is_err());
+        assert!(foreground_pgrp(fd).is_err());
+    }
+
+    #[test]
+    fn process_group_is_positive() {
+        assert!(process_group() > 0);
+    }
+}

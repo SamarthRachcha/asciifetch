@@ -6,6 +6,8 @@ mod manifest;
 mod probe;
 mod render;
 mod term;
+#[allow(dead_code)] // wired into strip mode from Task 9; drop this attribute then.
+mod tty;
 
 use anyhow::{Context, bail};
 use clap::Parser;
