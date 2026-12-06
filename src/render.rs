@@ -30,6 +30,7 @@ const MANIFEST_FILE: &str = "manifest.json";
 pub struct RenderOptions {
     pub cols: u16,
     pub rows: Option<u16>,
+    pub height_cap: Option<u16>,
     pub fps: f32,
     pub color: bool,
     pub grayscale: bool,
@@ -48,6 +49,10 @@ impl RenderOptions {
             .rows
             .map(|r| r.to_string())
             .unwrap_or_else(|| "-".into());
+        let cap = self
+            .height_cap
+            .map(|c| c.to_string())
+            .unwrap_or_else(|| "-".into());
         let map = match &self.map {
             Some(map) => format!("{}:{map}", map.len()),
             None => "-".to_string(),
@@ -56,9 +61,10 @@ impl RenderOptions {
         // mode is set, so `-C -g` and `-g` must share a cache entry.
         let color = self.color && !self.grayscale && !self.braille && self.map.is_none();
         format!(
-            "asciifetch-render-v1;cols={};rows={};fps={};color={};grayscale={};braille={};map={}",
+            "asciifetch-render-v1;cols={};rows={};cap={};fps={};color={};grayscale={};braille={};map={}",
             self.cols,
             rows,
+            cap,
             fps_label(self.fps),
             u8::from(color),
             u8::from(self.grayscale),
@@ -124,9 +130,14 @@ pub fn ffmpeg_args(
 /// mode flag is ever emitted. The frame path is always the final argument.
 pub fn converter_args(frame: &Path, opts: &RenderOptions) -> Vec<String> {
     let mut args: Vec<String> = Vec::new();
-    match opts.rows {
-        Some(rows) => args.extend(["-d".into(), format!("{},{}", opts.cols, rows)]),
-        None => args.extend(["-W".into(), opts.cols.to_string()]),
+    if let Some(cap) = opts.height_cap {
+        // Aspect-preserving height cap: never stretches to exact cells.
+        args.extend(["-H".into(), cap.to_string()]);
+    } else {
+        match opts.rows {
+            Some(rows) => args.extend(["-d".into(), format!("{},{}", opts.cols, rows)]),
+            None => args.extend(["-W".into(), opts.cols.to_string()]),
+        }
     }
     if opts.braille {
         args.push("-b".into());
@@ -242,7 +253,7 @@ pub fn render_into(
             0.0
         },
         cols: opts.cols,
-        rows: opts.rows.unwrap_or(0),
+        rows: opts.height_cap.or(opts.rows).unwrap_or(0),
         source: input.to_string_lossy().into_owned(),
         converter: tool_version("ascii-image-converter", &["--version"])?,
         ffmpeg: tool_version("ffmpeg", &["-version"])?,
@@ -326,6 +337,7 @@ mod tests {
         RenderOptions {
             cols,
             rows: None,
+            height_cap: None,
             fps: 30.0,
             color: true,
             grayscale: false,
@@ -488,6 +500,26 @@ mod tests {
     }
 
     #[test]
+    fn a_height_cap_uses_h_and_never_stretches() {
+        let mut o = opts(40);
+        o.height_cap = Some(12);
+        let args = converter_args(Path::new("f.png"), &o);
+        assert!(args.windows(2).any(|w| w[0] == "-H" && w[1] == "12"));
+        assert!(!args.iter().any(|a| a == "-d" || a == "-W"));
+    }
+
+    #[test]
+    fn the_height_cap_changes_the_fingerprint() {
+        let base = opts(40).fingerprint();
+        let mut capped = opts(40);
+        capped.height_cap = Some(12);
+        assert_ne!(base, capped.fingerprint());
+        let mut dimensioned = opts(40);
+        dimensioned.rows = Some(12);
+        assert_ne!(capped.fingerprint(), dimensioned.fingerprint());
+    }
+
+    #[test]
     fn tool_versions_are_non_empty() {
         let (converter, ffmpeg) = tool_versions().unwrap();
         assert!(!converter.is_empty(), "converter version was empty");
@@ -516,6 +548,7 @@ mod tests {
         let options = RenderOptions {
             cols: 30,
             rows: None,
+            height_cap: None,
             fps: 0.0,
             color: false,
             grayscale: true,

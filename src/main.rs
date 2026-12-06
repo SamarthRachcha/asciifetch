@@ -81,6 +81,7 @@ fn run_playback(
     let render_opts = RenderOptions {
         cols,
         rows: args.height,
+        height_cap: None,
         fps,
         // Colour is the default; braille/map/grayscale take precedence in the
         // converter argv, so `--color` only matters when no mode is set.
