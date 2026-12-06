@@ -182,10 +182,10 @@ fn run_compat_animated(
 
 /// Read one cached frame, dropping exactly one trailing newline.
 fn read_frame(dir: &Path, index: u32) -> anyhow::Result<Vec<String>> {
-    let path = dir.join("frames").join(format!("{:06}.ansi", index + 1));
+    let path = crate::frames::frame_path(dir, index);
     let bytes = std::fs::read(&path)
         .with_context(|| format!("failed to read cached frame {}", path.display()))?;
-    Ok(split_lines(&String::from_utf8_lossy(&bytes)))
+    Ok(crate::frames::split_lines(&String::from_utf8_lossy(&bytes)))
 }
 
 /// Reprint the last frame after a clean native exit.
@@ -254,20 +254,9 @@ fn capture_info(fastfetch: &Path, passthrough: &[String]) -> anyhow::Result<Vec<
             String::from_utf8_lossy(&output.stderr).trim()
         );
     }
-    Ok(split_lines(&String::from_utf8_lossy(&output.stdout)))
-}
-
-/// Split on `\n` and drop exactly one trailing empty line.
-///
-/// This mirrors trimming one final newline: intentional blank lines inside the
-/// art survive, while the terminator from the converter/fastfetch does not add
-/// a phantom row. Empty input yields no lines.
-fn split_lines(text: &str) -> Vec<String> {
-    let mut lines: Vec<String> = text.split('\n').map(str::to_string).collect();
-    if lines.last().is_some_and(String::is_empty) {
-        lines.pop();
-    }
-    lines
+    Ok(crate::frames::split_lines(&String::from_utf8_lossy(
+        &output.stdout,
+    )))
 }
 
 /// Write composed lines with an explicit carriage return per row.

@@ -2,6 +2,7 @@ mod ansi;
 mod backend;
 mod cache;
 mod cli;
+mod frames;
 mod manifest;
 mod probe;
 mod render;
@@ -16,7 +17,6 @@ use clap::Parser;
 
 use backend::{BackendChoice, RunOpts};
 use probe::MediaKind;
-use render::RenderOptions;
 use term::Terminal;
 
 fn main() {
@@ -78,51 +78,19 @@ fn run_playback(
         ),
     };
 
-    let render_opts = RenderOptions {
-        cols,
-        rows: args.height,
-        height_cap: None,
-        fps,
-        // Colour is the default; braille/map/grayscale take precedence in the
-        // converter argv, so `--color` only matters when no mode is set.
-        color: args.color || (args.map.is_none() && !args.grayscale && !args.braille),
-        grayscale: args.grayscale,
-        braille: args.braille,
-        map: args.map.clone(),
-    };
-    // The cache key must change when either renderer tool changes, or an
-    // upgrade would keep serving frames made by the old version.
-    let (converter, ffmpeg) = render::tool_versions()?;
-    let fingerprint = format!(
-        "{};converter={converter};ffmpeg={ffmpeg}",
-        render_opts.fingerprint()
-    );
-    let key = cache::key(&args.input, &fingerprint)?;
+    let render_opts = frames::render_options(args, cols, args.height, None, fps);
 
     if args.clear_cache {
         cache::clear()?;
     }
-    if !args.no_cache {
-        cache::sweep(args.cache_max_size, &[key.as_str()])?;
-    }
-
-    // Keeps a `--no-cache` staging directory alive for the whole run.
-    let mut _staging: Option<tempfile::TempDir> = None;
-    let (dir, manifest) = if args.no_cache {
-        let tmp = tempfile::tempdir().context("failed to create a temporary render directory")?;
-        let manifest = render::render_into(&args.input, media, &render_opts, tmp.path())?;
-        let dir = tmp.path().to_path_buf();
-        _staging = Some(tmp);
-        (dir, manifest)
-    } else if let Some(manifest) = cache::lookup(&key)? {
-        cache::touch(&key)?;
-        (cache::entry_dir(&key), manifest)
-    } else {
-        let tmp = tempfile::tempdir().context("failed to create a temporary render directory")?;
-        let manifest = render::render_into(&args.input, media, &render_opts, tmp.path())?;
-        cache::commit(&key, tmp.path(), &manifest)?;
-        (cache::entry_dir(&key), manifest)
-    };
+    let prepared = frames::prepare(
+        &args.input,
+        media,
+        &render_opts,
+        args.no_cache,
+        args.cache_max_size,
+        &[],
+    )?;
 
     // The native backend cannot suppress fastfetch's own info column, so
     // `--no-fetch` is served by the compat compositor regardless of `--backend`.
@@ -154,6 +122,6 @@ fn run_playback(
         loops,
     };
 
-    backend.run(&dir, &manifest, &run_opts, term)?;
+    backend.run(&prepared.dir, &prepared.manifest, &run_opts, term)?;
     Ok(if term.interrupted() { 130 } else { 0 })
 }
