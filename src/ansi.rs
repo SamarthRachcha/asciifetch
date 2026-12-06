@@ -3,7 +3,7 @@
 //! This module never rewrites or strips colour: it only measures what a
 //! terminal would actually draw and appends padding spaces.
 
-use unicode_width::UnicodeWidthStr;
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 /// Number of terminal cells `s` occupies.
 ///
@@ -60,6 +60,44 @@ fn skip_escape(chars: &mut std::str::Chars<'_>) {
     }
 }
 
+/// Copy at most `width` visible cells of `s`, keeping escape sequences intact.
+///
+/// A wide glyph that would straddle the edge is dropped rather than split. When
+/// anything was cut, `ESC[0m` is appended so no colour leaks past the strip.
+#[allow(dead_code)] // used by the strip painter from Task 8; drop this attribute then.
+pub fn clip_visible(s: &str, width: usize) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut used = 0usize;
+    let mut cut = false;
+    let mut i = 0;
+    while i < s.len() {
+        // `i` always sits on a char boundary.
+        let c = s[i..].chars().next().expect("i is in bounds");
+        if c == '\x1b' {
+            let rest = &s[i + 1..];
+            let mut probe = rest.chars();
+            skip_escape(&mut probe);
+            let consumed = rest.len() - probe.as_str().len();
+            let end = i + 1 + consumed;
+            out.push_str(&s[i..end]);
+            i = end;
+            continue;
+        }
+        let w = UnicodeWidthChar::width(c).unwrap_or(0);
+        if used + w > width {
+            cut = true;
+            break;
+        }
+        used += w;
+        out.push(c);
+        i += c.len_utf8();
+    }
+    if cut {
+        out.push_str("\x1b[0m");
+    }
+    out
+}
+
 /// Pad `s` on the right with spaces until it is `width` cells wide.
 ///
 /// Strings that are already at least `width` cells wide are returned unchanged.
@@ -113,5 +151,14 @@ mod tests {
     #[test]
     fn padding_never_truncates() {
         assert_eq!(pad_right("abcd", 2), "abcd");
+    }
+
+    #[test]
+    fn clipping_preserves_escapes_and_drops_a_straddling_wide_glyph() {
+        assert_eq!(clip_visible("\x1b[31mab\x1b[0m", 5), "\x1b[31mab\x1b[0m");
+        let cut = clip_visible("abcdef", 3);
+        assert_eq!(cut, "abc\x1b[0m");
+        assert_eq!(clip_visible("a漢b", 2), "a\x1b[0m");
+        assert_eq!(clip_visible("a漢b", 4), "a漢b");
     }
 }
