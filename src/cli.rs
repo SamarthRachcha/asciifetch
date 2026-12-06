@@ -27,6 +27,10 @@ pub struct Args {
     #[arg(short = 'H', long, value_parser = clap::value_parser!(u16).range(1..))]
     pub height: Option<u16>,
 
+    /// Height of the live strip in rows (default: half the screen)
+    #[arg(long = "strip-rows", value_name = "ROWS", value_parser = clap::value_parser!(u16).range(3..))]
+    pub strip_rows: Option<u16>,
+
     /// Playback fps (default: source fps, capped at 30)
     #[arg(long, value_parser = parse_fps)]
     pub fps: Option<f32>,
