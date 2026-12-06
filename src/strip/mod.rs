@@ -5,3 +5,5 @@ pub mod geometry;
 pub mod escape;
 
 pub mod registry;
+
+pub mod painter;
