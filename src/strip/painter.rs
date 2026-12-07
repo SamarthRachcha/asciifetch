@@ -240,9 +240,10 @@ pub fn run(args: Args) -> anyhow::Result<i32> {
         let Ok(pgrp) = tty::foreground_pgrp(1) else {
             break;
         };
-        let Ok(size) = tty::size(1) else {
+        let Ok((cols, rows)) = tty::size(1) else {
             break;
         };
+        let size = (rows, cols);
         if size != expected {
             resized = true;
         }
