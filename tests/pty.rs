@@ -1,0 +1,566 @@
+//! End-to-end tests over a real pty: setup bytes, stop, takeover, crash repair.
+//!
+//! These drive the actual binary, so they exercise the tty checks, the painter
+//! process, and the registry together. Each harness owns its own `openpty`
+//! master/slave pair, cache, and runtime dir, so tests do not interfere.
+//!
+//! A pty alone is not a terminal session: someone has to stay the session
+//! leader, or the foreground process group vanishes as soon as the parent
+//! exits. A tiny `sh` read-loop is that leader. It keeps the tty's foreground
+//! group alive and runs each `asciifetch` command in the same group, exactly as
+//! a non-job-control shell would.
+
+#![cfg(unix)]
+
+use std::ffi::CString;
+use std::fs::File;
+use std::io::{self, Write as _};
+use std::os::fd::{AsRawFd, FromRawFd, RawFd};
+use std::os::unix::ffi::OsStrExt as _;
+use std::os::unix::process::CommandExt as _;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+const BIN: &str = env!("CARGO_BIN_EXE_asciifetch");
+const DONE: &[u8] = b"\x01DONE:";
+
+/// A pty, its long-lived session leader, and one generated video.
+struct Harness {
+    _root: tempfile::TempDir,
+    runtime: PathBuf,
+    fixture: PathBuf,
+    master: File,
+    shell: Child,
+    stdin: Mutex<std::process::ChildStdin>,
+}
+
+impl Harness {
+    fn new() -> Harness {
+        let root = tempfile::tempdir().expect("temp dir");
+        let cache = root.path().join("cache");
+        let runtime = root.path().join("runtime");
+        std::fs::create_dir_all(&cache).unwrap();
+        std::fs::create_dir_all(&runtime).unwrap();
+
+        let fixture = root.path().join("testsrc.gif");
+        let status = Command::new("ffmpeg")
+            .args([
+                "-y",
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc=size=64x32:rate=4",
+                "-t",
+                "0.6",
+            ])
+            .arg(&fixture)
+            .status()
+            .expect("run ffmpeg");
+        assert!(status.success(), "ffmpeg failed to build the fixture");
+
+        let mut master: RawFd = -1;
+        let mut slave: RawFd = -1;
+        // SAFETY: `openpty` fills the two out-params; the window size is a
+        // plain struct we own.
+        unsafe {
+            let mut ws: libc::winsize = std::mem::zeroed();
+            ws.ws_row = 24;
+            ws.ws_col = 80;
+            let rc = libc::openpty(
+                &mut master,
+                &mut slave,
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                &ws,
+            );
+            assert_eq!(rc, 0, "openpty: {}", io::Error::last_os_error());
+        }
+        // SAFETY: the fds came from `openpty` and are uniquely ours.
+        let master = unsafe { File::from_raw_fd(master) };
+        let slave = unsafe { File::from_raw_fd(slave) };
+        set_nonblocking(master.as_raw_fd());
+
+        let slave_path =
+            std::fs::read_link(format!("/proc/self/fd/{}", slave.as_raw_fd())).expect("slave path");
+        let slave_path = CString::new(slave_path.as_os_str().as_bytes()).unwrap();
+
+        // The inner `sh -c` inherits the session leader's process group, which
+        // is the tty foreground group, so `asciifetch` passes its own check.
+        let script = r#"while IFS= read -r line; do sh -c "$line" </dev/null; printf '\001DONE:%s\001' "$?"; done"#;
+        let mut cmd = Command::new("sh");
+        cmd.arg("-c")
+            .arg(script)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::from(slave.try_clone().unwrap()))
+            .stderr(Stdio::from(slave.try_clone().unwrap()))
+            .env("XDG_CACHE_HOME", &cache)
+            .env("XDG_RUNTIME_DIR", &runtime)
+            .env("TERM", "xterm-256color");
+        // SAFETY: `setsid`, `open`, `ioctl`, and `close` are async-signal-safe
+        // and run in the forked child before exec. Claiming the pty here, from
+        // a process that will stay alive, keeps the foreground group valid
+        // after every `asciifetch` parent exits.
+        unsafe {
+            cmd.pre_exec(move || {
+                if libc::setsid() == -1 {
+                    return Err(io::Error::last_os_error());
+                }
+                let fd = libc::open(slave_path.as_ptr(), libc::O_RDWR);
+                if fd == -1 {
+                    return Err(io::Error::last_os_error());
+                }
+                let rc = libc::ioctl(fd, libc::TIOCSCTTY, 0);
+                libc::close(fd);
+                if rc == -1 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let mut shell = cmd.spawn().expect("spawn session leader");
+        let stdin = shell.stdin.take().expect("shell stdin");
+        drop(slave);
+
+        Harness {
+            _root: root,
+            runtime,
+            fixture,
+            master,
+            shell,
+            stdin: Mutex::new(stdin),
+        }
+    }
+
+    fn fixture(&self) -> &Path {
+        &self.fixture
+    }
+
+    /// Start the strip and wait for the parent to exit (plus a moment of
+    /// painter output).
+    fn start(&self, extra: &[&str]) -> Run<'_> {
+        let mut line = String::new();
+        let mut push = |arg: &str| {
+            if !line.is_empty() {
+                line.push(' ');
+            }
+            line.push_str(&quote(arg));
+        };
+        push(BIN);
+        push(&self.fixture.to_string_lossy());
+        for arg in extra {
+            push(arg);
+        }
+        push("--loop");
+        push("0");
+
+        let (bytes, status) = self.run_line(&line, Duration::from_millis(1200));
+        assert_eq!(
+            status.code(),
+            Some(0),
+            "the strip parent failed:\n{}",
+            String::from_utf8_lossy(&bytes)
+        );
+        Run {
+            harness: self,
+            bytes,
+        }
+    }
+
+    /// Run a command on the pty and return its exit code (success not required).
+    fn exit_code(&self, extra: &[&str]) -> i32 {
+        let fixture = self.fixture.to_string_lossy();
+        let mut line = quote(BIN);
+        line.push(' ');
+        line.push_str(&quote(&fixture));
+        for arg in extra {
+            line.push(' ');
+            line.push_str(&quote(arg));
+        }
+        let (_bytes, status) = self.run_line(&line, Duration::from_millis(300));
+        status.code().unwrap_or(-1)
+    }
+
+    /// Run `asciifetch --stop` on the pty and return everything it wrote.
+    fn stop(&self) -> Vec<u8> {
+        let (bytes, status) = self.run_line(
+            &format!("{} --stop", quote(BIN)),
+            Duration::from_millis(500),
+        );
+        assert_eq!(
+            status.code(),
+            Some(0),
+            "`--stop` failed:\n{}",
+            String::from_utf8_lossy(&bytes)
+        );
+        bytes
+    }
+
+    fn stop_quiet(&self) {
+        let _ = self.run_line(
+            &format!("{} --stop", quote(BIN)),
+            Duration::from_millis(300),
+        );
+    }
+
+    /// Send one shell line, wait for the sentinel, then keep draining the pty
+    /// for `after` so painter frames are captured.
+    fn run_line(&self, line: &str, after: Duration) -> (Vec<u8>, ExitStatus) {
+        {
+            let mut stdin = self.stdin.lock().unwrap();
+            stdin
+                .write_all(line.as_bytes())
+                .and_then(|()| stdin.write_all(b"\n"))
+                .and_then(|()| stdin.flush())
+                .expect("write to session leader");
+        }
+
+        let mut out = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(120);
+        loop {
+            read_step(&self.master, &mut out, 50);
+            if let Some(code) = find_done(&out) {
+                read_for(&self.master, &mut out, after);
+                return (out, exit_status(code));
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the session leader never reported completion:\n{}",
+                String::from_utf8_lossy(&out)
+            );
+        }
+    }
+
+    /// The single registry JSON for this pty, or a path that does not exist.
+    fn registry(&self) -> PathBuf {
+        let dir = self.runtime.join("asciifetch").join("painters");
+        let mut files: Vec<PathBuf> = match std::fs::read_dir(&dir) {
+            Ok(entries) => entries
+                .filter_map(Result::ok)
+                .map(|entry| entry.path())
+                .filter(|path| path.extension().is_some_and(|ext| ext == "json"))
+                .collect(),
+            Err(_) => Vec::new(),
+        };
+        files.sort();
+        match files.len() {
+            0 => dir.join("missing.json"),
+            1 => files.remove(0),
+            n => panic!("expected one registry entry, found {n}: {files:?}"),
+        }
+    }
+
+    fn read_pid(&self) -> u32 {
+        let path = self.registry();
+        let text = std::fs::read_to_string(&path)
+            .unwrap_or_else(|err| panic!("reading {}: {err}", path.display()));
+        let value: serde_json::Value = serde_json::from_str(&text).expect("registry json");
+        value["pid"].as_u64().expect("pid") as u32
+    }
+
+    /// Kill any painter left behind and then the session leader.
+    fn reap(&self) {
+        let dir = self.runtime.join("asciifetch").join("painters");
+        if let Ok(entries) = std::fs::read_dir(&dir) {
+            for entry in entries.flatten() {
+                if let Ok(text) = std::fs::read_to_string(entry.path())
+                    && let Ok(value) = serde_json::from_str::<serde_json::Value>(&text)
+                    && let Some(pid) = value["pid"].as_u64()
+                {
+                    // SAFETY: the registry names a process we spawned.
+                    unsafe {
+                        libc::kill(pid as i32, libc::SIGKILL);
+                    }
+                }
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+    }
+}
+
+impl Drop for Harness {
+    fn drop(&mut self) {
+        self.reap();
+        let _ = self.shell.kill();
+        let _ = self.shell.wait();
+    }
+}
+
+/// A started strip. Dropping it stops the painter so a failed assertion never
+/// leaks a background process.
+struct Run<'a> {
+    harness: &'a Harness,
+    bytes: Vec<u8>,
+}
+
+impl Drop for Run<'_> {
+    fn drop(&mut self) {
+        self.harness.stop_quiet();
+    }
+}
+
+// `ExitStatus` cannot be constructed from a code, so tests that only need the
+// code get a tiny shim that keeps the call sites readable.
+fn exit_status(code: i32) -> ExitStatus {
+    use std::os::unix::process::ExitStatusExt as _;
+    ExitStatus::from_raw(code << 8)
+}
+
+fn quote(text: &str) -> String {
+    let mut out = String::from("'");
+    for ch in text.chars() {
+        if ch == '\'' {
+            out.push_str("'\\''");
+        } else {
+            out.push(ch);
+        }
+    }
+    out.push('\'');
+    out
+}
+
+fn set_nonblocking(fd: RawFd) {
+    // SAFETY: `F_GETFL`/`F_SETFL` only read and set flags on our own fd.
+    unsafe {
+        let flags = libc::fcntl(fd, libc::F_GETFL);
+        assert!(
+            flags != -1,
+            "fcntl(F_GETFL): {}",
+            io::Error::last_os_error()
+        );
+        let rc = libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
+        assert!(rc != -1, "fcntl(F_SETFL): {}", io::Error::last_os_error());
+    }
+}
+
+fn read_available(fd: RawFd, out: &mut Vec<u8>) {
+    let mut buf = [0u8; 8192];
+    loop {
+        // SAFETY: `buf` is a live, writable array and `fd` is the pty master.
+        let n = unsafe { libc::read(fd, buf.as_mut_ptr().cast(), buf.len()) };
+        if n > 0 {
+            out.extend_from_slice(&buf[..n as usize]);
+        } else {
+            // `EAGAIN` means the buffer is empty; `EIO` means no slave is open.
+            break;
+        }
+    }
+}
+
+/// One poll/read cycle of at most `timeout` ms.
+fn read_step(master: &File, out: &mut Vec<u8>, timeout: i32) {
+    let mut pfd = libc::pollfd {
+        fd: master.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    // SAFETY: one valid `pollfd`.
+    if unsafe { libc::poll(&mut pfd, 1, timeout) } > 0 {
+        read_available(master.as_raw_fd(), out);
+    }
+}
+
+fn read_for(master: &File, out: &mut Vec<u8>, duration: Duration) {
+    let deadline = Instant::now() + duration;
+    while Instant::now() < deadline {
+        read_step(master, out, 50);
+    }
+    read_available(master.as_raw_fd(), out);
+}
+
+/// Find `\x01DONE:<code>\x01` and return the code.
+fn find_done(bytes: &[u8]) -> Option<i32> {
+    let mut from = 0;
+    while let Some(pos) = bytes[from..]
+        .windows(DONE.len())
+        .position(|window| window == DONE)
+    {
+        let start = from + pos + DONE.len();
+        let mut end = start;
+        while end < bytes.len() && bytes[end].is_ascii_digit() {
+            end += 1;
+        }
+        if end < bytes.len() && bytes[end] == 1 {
+            return std::str::from_utf8(&bytes[start..end])
+                .ok()
+                .and_then(|text| text.parse().ok());
+        }
+        from = start;
+    }
+    None
+}
+
+fn contains(haystack: &[u8], needle: &[u8]) -> bool {
+    haystack
+        .windows(needle.len())
+        .any(|window| window == needle)
+}
+
+/// Every row number in an `ESC[row;colH` sequence that sits between a cursor
+/// save (`ESC7`) and restore (`ESC8`) — i.e. rows the painter addressed.
+fn rows_inside_cursor_saves(bytes: &[u8]) -> Vec<u16> {
+    let mut rows = Vec::new();
+    let mut inside = false;
+    let mut i = 0;
+    while i + 1 < bytes.len() {
+        if bytes[i] != 0x1b {
+            i += 1;
+            continue;
+        }
+        match bytes[i + 1] {
+            b'7' => {
+                inside = true;
+                i += 2;
+            }
+            b'8' => {
+                inside = false;
+                i += 2;
+            }
+            b'[' => {
+                let start = i + 2;
+                let mut j = start;
+                while j < bytes.len() && (bytes[j].is_ascii_digit() || bytes[j] == b';') {
+                    j += 1;
+                }
+                if j >= bytes.len() {
+                    break;
+                }
+                if inside && bytes[j] == b'H' {
+                    let params = &bytes[start..j];
+                    if let Some(semi) = params.iter().position(|&b| b == b';')
+                        && let Ok(row) = std::str::from_utf8(&params[..semi])
+                            .unwrap_or("")
+                            .parse::<u16>()
+                    {
+                        rows.push(row);
+                    }
+                }
+                i = j + 1;
+            }
+            _ => i += 2,
+        }
+    }
+    rows
+}
+
+fn pid_alive(pid: u32) -> bool {
+    // SAFETY: signal 0 performs only an existence/permission check.
+    let rc = unsafe { libc::kill(pid as i32, 0) };
+    rc == 0 || io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+}
+
+fn wait_until_dead(pid: u32) {
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while pid_alive(pid) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn the_parent_returns_and_the_painter_stays_in_the_strip() {
+    let h = Harness::new();
+    let run = h.start(&["--fps", "2"]);
+    let shown = || String::from_utf8_lossy(&run.bytes).into_owned();
+    assert!(
+        contains(&run.bytes, b"\x1b[1;12r"),
+        "region not set:\n{}",
+        shown()
+    );
+    assert!(
+        contains(&run.bytes, b"\x1b7"),
+        "no frame painted:\n{}",
+        shown()
+    );
+    let rows = rows_inside_cursor_saves(&run.bytes);
+    assert!(
+        !rows.is_empty(),
+        "no addressed rows inside a frame:\n{}",
+        shown()
+    );
+    for row in rows {
+        assert!(row >= 13, "painter addressed row {row}, above the strip");
+    }
+    assert!(
+        !contains(&run.bytes, b"\x1b[2J"),
+        "painter cleared the screen"
+    );
+    assert!(!contains(&run.bytes, b"\x1b[H"), "painter homed the cursor");
+}
+
+#[test]
+fn the_painter_never_reads_input() {
+    let h = Harness::new();
+    let _run = h.start(&["--fps", "2"]);
+    let pid = h.read_pid();
+    let fd0 = std::fs::read_link(format!("/proc/{pid}/fd/0")).expect("read fd 0");
+    assert_eq!(fd0, Path::new("/dev/null"));
+}
+
+#[test]
+fn stop_restores_the_region_and_removes_the_entry() {
+    let h = Harness::new();
+    let _run = h.start(&["--fps", "2"]);
+    let stop = h.stop();
+    assert!(
+        contains(&stop, b"\x1b[r"),
+        "region not reset:\n{}",
+        String::from_utf8_lossy(&stop)
+    );
+    assert!(!h.registry().exists());
+}
+
+#[test]
+fn a_second_run_takes_over_from_the_first() {
+    let h = Harness::new();
+    let first = h.start(&["--fps", "2"]);
+    let first_pid = h.read_pid();
+    let _second = h.start(&["--fps", "2"]);
+    assert_ne!(h.read_pid(), first_pid);
+    wait_until_dead(first_pid);
+    assert!(!pid_alive(first_pid), "the first painter survived");
+    drop(first);
+}
+
+#[test]
+fn stop_repairs_a_sigkilled_painter() {
+    let h = Harness::new();
+    let _run = h.start(&["--fps", "2"]);
+    let pid = h.read_pid();
+    // SAFETY: the pid names our own painter.
+    unsafe { libc::kill(pid as i32, libc::SIGKILL) };
+    wait_until_dead(pid);
+    let stop = h.stop();
+    assert!(
+        contains(&stop, b"\x1b[r"),
+        "the region was not repaired:\n{}",
+        String::from_utf8_lossy(&stop)
+    );
+    assert!(!h.registry().exists());
+}
+
+#[test]
+fn no_cache_in_strip_mode_is_a_usage_error() {
+    let h = Harness::new();
+    assert_eq!(h.exit_code(&["--no-cache"]), 2);
+}
+
+#[test]
+fn piped_output_is_refused() {
+    let h = Harness::new();
+    let output = Command::new(BIN)
+        .arg(h.fixture())
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .expect("run asciifetch");
+    assert_eq!(output.status.code(), Some(1));
+    let err = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        err.contains("terminal"),
+        "expected a tty refusal, got: {err}"
+    );
+}
