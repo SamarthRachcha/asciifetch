@@ -76,6 +76,7 @@ says otherwise. Stills always print one frame and exit 0.
 ```bash
 asciifetch example.mp4                 # live strip, prompt back at once
 asciifetch example.mp4 --strip-rows 16 # a taller strip
+asciifetch example.mp4 --no-fetch      # live strip, art only (wider art)
 asciifetch example.mp4 --full --width 40  # blocking, fastfetch beside the art
 asciifetch loop.gif --full --fps 15 --loop 2
 asciifetch photo.png -b                # braille
@@ -83,12 +84,17 @@ asciifetch --stop                      # stop the strip on this terminal
 ```
 
 **The live strip.** The bottom `N` rows of the terminal are reserved with a
-scroll region; everything above stays a normal shell. The art is centred and
-`--strip-rows` sets the height (default `max(4, rows/2)`, clamped to
-`3..=rows-2`). In strip mode an explicit `-W`/`-H` crops the art rather than
-stretching it. Resizing the terminal ends the animation. `--backend`,
-`--info-interval`, `--fastfetch-args`, `--no-fetch`, and `--no-key-exit` have no
-effect in strip mode, and `--no-cache` is refused unless you add `--full`.
+scroll region; everything above stays a normal shell. The art sits on the left
+and the system info captured at launch sits beside it; `--strip-rows` sets the
+height (default `max(4, rows/2)`, clamped to `3..=rows-2`). The info is capped
+at half the strip's width and clipped to fit, and a block taller than the strip
+is clipped with a warning naming `--strip-rows`. The snapshot is taken once, so
+`--info-interval` has no effect here; `--fastfetch-args` selects the modules and
+`--no-fetch` keeps the strip art-only at full width. An explicit `-W`/`-H` crops
+the art rather than stretching it. Resizing the terminal ends the animation.
+`--backend` and `--no-key-exit` have no effect in strip mode, and `--no-cache`
+is refused unless you add `--full`. If fastfetch is missing or fails, the strip
+refuses to start and suggests `--no-fetch`.
 
 The strip is screen furniture, not a separate window: `clear` and `Ctrl-L` keep
 the shell usable but move new output to the top of the region, and closing the
@@ -104,10 +110,11 @@ with `TOSTOP` set is unsupported.
 
 **Rendering width.** In full-screen mode, without `--width`, the art is sized
 from the terminal: `clamp(round_to_5(cols - 40), 20, 100)` cells, leaving room
-for the info column. In strip mode it uses the terminal width minus a 2-cell
-gutter each side, capped at 160 cells, fit to the strip height while preserving
-the source aspect. The width is part of the cache key; resizing the terminal
-mid-playback ends the strip (or is ignored until the next run with `--full`).
+for the info column. In strip mode it starts from the terminal width minus a
+2-cell gutter each side, capped at 160 cells, then gives the info column up to
+half of that; the art is fit to the strip height while preserving the source
+aspect. The width is part of the cache key; resizing the terminal mid-playback
+ends the strip (or is ignored until the next run with `--full`).
 
 ## Backends
 
@@ -169,6 +176,8 @@ The live strip is specified and planned in the repository:
 
 - [Design](docs/superpowers/specs/2026-12-06-asciifetch-strip-design.md) — the
   bottom strip, scroll region, painter/registry, and accepted limitations.
+- [Info beside the art](docs/superpowers/specs/2026-12-07-strip-info-design.md)
+  — the launch-time info snapshot, width budget, and composed paint.
 - [Plan](docs/superpowers/plans/2026-12-06-asciifetch-live-strip.md) — the
   implementation steps and the tests that pin them.
 

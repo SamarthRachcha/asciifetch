@@ -18,6 +18,7 @@ use std::fs::File;
 use std::io::{self, Write as _};
 use std::os::fd::{AsRawFd, FromRawFd, RawFd};
 use std::os::unix::ffi::OsStrExt as _;
+use std::os::unix::fs::PermissionsExt as _;
 use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
@@ -33,6 +34,7 @@ struct Harness {
     cache: PathBuf,
     runtime: PathBuf,
     fixture: PathBuf,
+    fake_fastfetch: PathBuf,
     master: File,
     shell: Child,
     stdin: Mutex<std::process::ChildStdin>,
@@ -63,6 +65,17 @@ impl Harness {
             .status()
             .expect("run ffmpeg");
         assert!(status.success(), "ffmpeg failed to build the fixture");
+
+        // A fake fastfetch keeps these tests hermetic: no test depends on the
+        // host's install or its modules. `FAKE_INFO_ROWS` makes it tall on
+        // demand to exercise the strip's clipping warning.
+        let fake_fastfetch = root.path().join("fake-fastfetch");
+        std::fs::write(
+            &fake_fastfetch,
+            "#!/bin/sh\ni=0\nn=${FAKE_INFO_ROWS:-2}\nwhile [ \"$i\" -lt \"$n\" ]; do\n  printf 'FAKE_OS: TestOS %s\\n' \"$i\"\n  i=$((i + 1))\ndone\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_fastfetch, std::fs::Permissions::from_mode(0o755)).unwrap();
 
         let mut master: RawFd = -1;
         let mut slave: RawFd = -1;
@@ -102,6 +115,7 @@ impl Harness {
             .stderr(Stdio::from(slave.try_clone().unwrap()))
             .env("XDG_CACHE_HOME", &cache)
             .env("XDG_RUNTIME_DIR", &runtime)
+            .env("ASCIIFETCH_FASTFETCH", &fake_fastfetch)
             .env("TERM", "xterm-256color");
         // SAFETY: `setsid`, `open`, `ioctl`, and `close` are async-signal-safe
         // and run in the forked child before exec. Claiming the pty here, from
@@ -133,6 +147,7 @@ impl Harness {
             cache,
             runtime,
             fixture,
+            fake_fastfetch,
             master,
             shell,
             stdin: Mutex::new(stdin),
@@ -266,6 +281,15 @@ impl Harness {
             1 => files.remove(0),
             n => panic!("expected one registry entry, found {n}: {files:?}"),
         }
+    }
+
+    /// The info file the painter for this pty composes beside the art.
+    fn info_file(&self) -> PathBuf {
+        self.registry().with_extension("info")
+    }
+
+    fn fake_fastfetch(&self) -> &Path {
+        &self.fake_fastfetch
     }
 
     fn read_pid(&self) -> u32 {
@@ -568,6 +592,85 @@ fn a_forking_wrapper_keeps_the_strip_alive() {
         contains(&more, b"\x1b7"),
         "no frames after the wrapper exited:\n{}",
         String::from_utf8_lossy(&more)
+    );
+}
+
+#[test]
+fn the_strip_shows_the_info_beside_the_art() {
+    let h = Harness::new();
+    assert!(h.fake_fastfetch().is_file());
+    let run = h.start(&["--fps", "2"]);
+    let text = String::from_utf8_lossy(&run.bytes);
+    assert!(text.contains("FAKE_OS: TestOS 0"), "info missing:\n{text}");
+    assert!(
+        text.contains("FAKE_OS: TestOS 1"),
+        "second info row missing:\n{text}"
+    );
+    let needle = b"FAKE_OS: TestOS 0";
+    let hits = run
+        .bytes
+        .windows(needle.len())
+        .filter(|window| *window == needle)
+        .count();
+    assert!(
+        hits >= 2,
+        "the info must stay on screen across frames (found {hits})"
+    );
+}
+
+#[test]
+fn no_fetch_keeps_the_strip_art_only() {
+    let h = Harness::new();
+    let run = h.start(&["--fps", "2", "--no-fetch"]);
+    assert!(!String::from_utf8_lossy(&run.bytes).contains("FAKE_OS"));
+}
+
+#[test]
+fn a_broken_fastfetch_is_refused_with_a_hint() {
+    let h = Harness::new();
+    let line = format!(
+        "ASCIIFETCH_FASTFETCH=/bin/false {}",
+        h.line_for(&["--loop", "0"])
+    );
+    let (bytes, status) = h.run_line(&line, Duration::from_millis(300));
+    let text = String::from_utf8_lossy(&bytes);
+    assert_eq!(status.code(), Some(1), "expected a refusal:\n{text}");
+    assert!(text.contains("--no-fetch"), "expected a hint:\n{text}");
+    assert!(
+        !contains(&bytes, b"\x1b[1;"),
+        "nothing may be drawn before the failure:\n{text}"
+    );
+}
+
+#[test]
+fn stopping_the_strip_removes_the_info_file() {
+    let h = Harness::new();
+    let _run = h.start(&["--fps", "2"]);
+    assert!(
+        h.info_file().exists(),
+        "the start should write the info file"
+    );
+    h.stop();
+    assert!(!h.info_file().exists(), "the info file outlived the strip");
+}
+
+#[test]
+fn a_tall_info_block_warns_about_the_clipped_rows() {
+    let h = Harness::new();
+    let line = format!(
+        "FAKE_INFO_ROWS=30 {}",
+        h.line_for(&["--fps", "2", "--loop", "0"])
+    );
+    let (bytes, status) = h.run_line(&line, Duration::from_millis(1200));
+    assert_eq!(status.code(), Some(0));
+    let text = String::from_utf8_lossy(&bytes);
+    assert!(
+        text.contains("extra rows are hidden"),
+        "no warning:\n{text}"
+    );
+    assert!(
+        text.contains("--strip-rows"),
+        "warning must name the flag:\n{text}"
     );
 }
 

@@ -33,6 +33,39 @@ pub fn strip_cols(cols: u16) -> u16 {
         .min(cols)
 }
 
+/// Gap between the art and the info column, in cells.
+pub const INFO_GAP: u16 = 2;
+/// The narrowest info column worth drawing.
+pub const MIN_INFO: u16 = 8;
+/// The narrowest art column kept when the info is shown.
+pub const MIN_ART: u16 = 20;
+
+/// Split `available` cells between art and info.
+///
+/// The info is capped at half the strip so the animation keeps at least half;
+/// the art never drops below `MIN_ART`; a leftover info column narrower than
+/// `MIN_INFO` is dropped and the art takes the whole width. An explicit art
+/// width wins, and the info takes what is left after it.
+pub fn widths(available: u16, natural_info: u16, explicit_art: Option<u16>) -> (u16, u16) {
+    if natural_info == 0 {
+        return (explicit_art.unwrap_or(available).min(available), 0);
+    }
+    if let Some(art) = explicit_art {
+        let art = art.min(available);
+        let info = available
+            .saturating_sub(art.saturating_add(INFO_GAP))
+            .min(natural_info);
+        return (art, if info < MIN_INFO { 0 } else { info });
+    }
+    let info = natural_info.min(available / 2);
+    let art = available.saturating_sub(INFO_GAP + info);
+    if art >= MIN_ART {
+        (art, info)
+    } else {
+        (available, 0)
+    }
+}
+
 /// Whether the art should be sized by width or by a height cap.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Fit {
@@ -105,6 +138,16 @@ mod tests {
         assert_eq!(strip_cols(20), 20);
         assert_eq!(strip_cols(10), 10);
         assert_eq!(strip_cols(200), 160);
+    }
+
+    #[test]
+    fn the_strip_width_splits_between_art_and_info() {
+        assert_eq!(widths(75, 0, None), (75, 0));
+        assert_eq!(widths(75, 20, None), (53, 20));
+        assert_eq!(widths(75, 60, None), (36, 37)); // info capped at half
+        assert_eq!(widths(30, 60, None), (30, 0)); // no room: art only
+        assert_eq!(widths(75, 60, Some(40)), (40, 33)); // explicit width wins
+        assert_eq!(widths(75, 60, Some(70)), (70, 0)); // leftover too narrow
     }
 
     #[test]

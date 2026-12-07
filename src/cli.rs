@@ -105,6 +105,18 @@ pub struct Args {
     _version: Option<bool>,
 }
 
+impl Args {
+    /// `--fastfetch-args`, split the way both playback paths pass it on.
+    pub fn fastfetch_passthrough(&self) -> Vec<String> {
+        self.fastfetch_args
+            .as_deref()
+            .unwrap_or_default()
+            .split_whitespace()
+            .map(str::to_owned)
+            .collect()
+    }
+}
+
 /// Parse a byte size such as `512`, `2K`, `64MiB`, or `2G` (binary units).
 ///
 /// A size must be positive; the suffix is case-insensitive and may be written

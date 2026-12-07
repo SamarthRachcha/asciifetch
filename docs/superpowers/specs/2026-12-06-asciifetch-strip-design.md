@@ -138,13 +138,17 @@ painter, which repairs a `SIGKILL`ed one.
 1. Require stdout to be a tty and the process to be the tty's foreground
    process group (refuse `asciifetch clip.mp4 &`). Probe the input, resolve the
    absolute path, compute strip geometry from the tty size, and get or build
-   the frames (as today). No raw mode is entered at any point in strip mode.
+   the frames (as today). Then, unless `--no-fetch`, resolve the fastfetch
+   backend and capture its info column once (a failure refuses the run before
+   any terminal bytes are written). No raw mode is entered at any point in
+   strip mode.
 2. Stop any painter already registered for this tty (same code path as
    `--stop`) so runs never stack.
-3. Write the setup sequence and spawn the painter.
+3. Write the clipped info column beside the registry entry, write the setup
+   sequence, and spawn the painter.
 4. Sleep 30 ms and `try_wait()`: a painter that died immediately means exec or
-   setup failed, so tear the region down and exit 1. Otherwise write the
-   registry entry and exit 0.
+   setup failed, so tear the region down, remove the info file, and exit 1.
+   Otherwise write the registry entry and exit 0.
 
 The parent does no painting and does not wait for the painter afterwards. The
 30 ms check catches the failures that matter (bad exec, unreadable manifest)
@@ -159,13 +163,16 @@ position request, or swallow a `Ctrl-C`. It stays in the shell's session (only
 its process group changes), so the tty association — and `tcgetpgrp` — remain
 valid; keyboard signals go to the shell's foreground group, not the painter.
 
-Hidden arguments: cache entry directory, strip height, terminal rows/cols,
-parent process group, shell process group, loops, registry path. The parent
-reports `getpgid(getppid())` so the painter never has to guess which group is
-the shell; `0` means unknown and the painter falls back to adoption.
+Hidden arguments: cache entry directory, info file path, art width, strip height,
+terminal rows/cols, parent process group, shell process group, loops, registry
+path. The parent reports the shell's group (`getpgid(getppid())` when it differs
+from ours) so the painter never has to guess which group is the shell; `0` means
+unknown (a forking wrapper put us in its own group) and the painter falls back
+to adopting the first group that takes the tty back.
 
 Startup: load `manifest.json`, read and measure frame 1 (rows, visible width via
-`ansi::visible_width` for centring), paint frame 0, then loop.
+`ansi::visible_width` for centring), read the info column, paint frame 0, then
+loop.
 
 Loop (no important work per tick beyond a due-check):
 
@@ -190,9 +197,11 @@ Loop (no important work per tick beyond a due-check):
 - On paused→active: repaint immediately (this re-asserts margins and restores
   the strip after `clear`/`Ctrl-L`).
 - While active, paint when `floor(active_ms * fps / 1000)` advances; drop
-  frames if behind. Time spent paused is not accumulated, so running `vim` does
-  not consume a finite `--loop` budget. Sleep until the next frame deadline,
-  capped at 33 ms while active and 50 ms while paused.
+  frames if behind. Every frame is composed with the stored info column before
+  it is written (see "Rendering and geometry"). Time spent paused is not
+  accumulated, so running `vim` does not consume a finite `--loop` budget. Sleep
+  until the next frame deadline, capped at 33 ms while active and 50 ms while
+  paused.
 - On a frame that cannot be read (cache evicted, tty gone) or a failed write,
   tear down best-effort and exit.
 - Exit after `frame_count * loops` frames when `loops > 0`; otherwise run until
@@ -208,7 +217,9 @@ before exit. `SIGKILL` cannot be handled (`--stop` repairs it).
 `key`, `entry`, `tty`, `rows`, `strip`, `started_unix` (`strip` lets `--stop`
 repair the region after `SIGKILL`). The parent writes it atomically
 (`temp + rename`) after spawning; the painter and `--stop` remove it (only if
-it still names that pid).
+it still names that pid). The captured info column lives beside it as
+`<tty>.info`; the painter removes it on exit, and `--stop`/`--clear-cache`
+remove it when they clean up an entry whose painter is gone.
 
 `asciifetch --stop`:
 
@@ -225,11 +236,13 @@ clap makes `INPUT` required unless `--stop` is given.
 
 ## Rendering and geometry
 
-- Strip renders use the full terminal width, not the 40-cell info reservation:
-  `cols = clamp(round5(cols - 4), 20, 160)`.
-- Aspect-correct fit: compute the art's natural height at that width from the
-  probed source size, `natural_rows = floor(cols * src_h / (2 * src_w))`.
-  - `natural_rows <= k` → render with `-W cols` (width binds; height is natural).
+- Strip renders start from the terminal width minus the small gutter:
+  `available = clamp(round5(cols - 4), 20, 160)`. The info column then takes a
+  slice of `available` (see "Info beside the art"); without info the art gets
+  all of it.
+- Aspect-correct fit: compute the art's natural height at the art width from
+  the probed source size, `natural_rows = floor(art * src_h / (2 * src_w))`.
+  - `natural_rows <= k` → render with `-W art` (width binds; height is natural).
   - otherwise → render with `-H k` (height binds; width is narrower).
 - This adds one render option, an aspect-preserving **height cap**, emitted as
   `-H k`. It must not reuse the existing `rows` field, which emits
@@ -246,6 +259,32 @@ clap makes `INPUT` required unless `--stop` is given.
   `ansi::visible_width`; frames are clipped to the strip's remaining columns
   (ANSI-aware, preserving SGR) and each row is cleared first.
 
+### Info beside the art
+
+The info column is a **snapshot taken at launch**, not a live feed.
+
+- Width split: `available = clamp(round5(cols - 4), 20, 160)`. The info's
+  natural width is the widest captured line. The info is capped at half
+  `available`; the art keeps at least 20 cells; a leftover info column narrower
+  than 8 cells is dropped and the art takes the whole width. An explicit `-W`
+  wins for the art and the info takes what is left (or is dropped).
+- The parent clips every info line to that budget with `ansi::clip_visible`
+  (wide glyphs are never split, SGR survives) and trims trailing blank lines.
+  A block taller than the strip is kept but clipped at paint time; the parent
+  prints one warning naming `--strip-rows`.
+- The art is rendered at the reduced width, so the cache stays **art-only** and
+  cache keys are unaffected by the info.
+- The painter pads every art line to the render width, then merges the info
+  beside it with `backend::compat::compose` (art left, info right, two-cell
+  gap). Padding to a fixed width keeps the info column from moving as frames
+  change. The composed line is clipped to the strip's remaining columns before
+  painting.
+- `--no-fetch` skips capture entirely: no info file, art at full width.
+  A fastfetch that is missing or fails refuses the run with exit 1 and a
+  `--no-fetch` hint before any terminal bytes are written.
+- `--fastfetch-args` selects the modules (as with `--full`); `--info-interval`
+  still has no effect because the snapshot never refreshes.
+
 Art modes, colour precedence, ffmpeg extraction, cache layout, and the manifest
 are unchanged. The manifest's `rows` records the height cap (or 0).
 
@@ -261,9 +300,9 @@ are unchanged. The manifest's `rows` records the height cap (or 0).
 
 - `--no-cache` + strip mode is a usage error: the frames must outlive the parent
   process. The message suggests `--full --no-cache`.
-- `--backend`, `--fastfetch-args`, `--info-interval`, `--no-fetch`,
-  `--no-key-exit` are accepted but have no effect in strip mode (documented);
-  they still apply with `--full`.
+- `--backend` and `--no-key-exit` are accepted but have no effect in strip
+  mode (documented); they still apply with `--full`. `--fastfetch-args` and
+  `--no-fetch` do affect the strip's info column; `--info-interval` does not.
 - `--loop N` in strip mode clears up after N loops.
 - `--clear-cache` stops every registered painter first, then clears; `sweep`
   skips keys named by live registry entries and the key about to be used.
@@ -273,7 +312,8 @@ are unchanged. The manifest's `rows` records the height cap (or 0).
 
 | Situation | Result |
 |---|---|
-| Painter exits within 30 ms of spawn | parent resets region, clears strip, exits 1 |
+| Painter exits within 30 ms of spawn | parent resets region, clears strip, removes the info file, exits 1 |
+| `fastfetch` missing or failing (no `--no-fetch`) | strip refuses before drawing; exit 1 with a `--no-fetch` hint |
 | Parent is not the foreground process group | strip mode refuses; `--full` still works |
 | Painter `SIGKILL`ed | region stays set; `asciifetch --stop`, `reset`, or closing the tab repairs it |
 | Terminal resized | painter tears down and exits 0 |

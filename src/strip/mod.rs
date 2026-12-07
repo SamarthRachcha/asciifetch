@@ -21,6 +21,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, bail};
 
+use crate::ansi;
 use crate::cli;
 use crate::frames;
 use crate::probe::MediaInfo;
@@ -39,7 +40,50 @@ pub fn run(args: &cli::Args, input: &Path, media: &MediaInfo) -> anyhow::Result<
 
     let (cols, rows) = tty::size(1)?;
     let strip = geometry::strip_rows(rows, args.strip_rows)?;
-    let width = args.width.unwrap_or_else(|| geometry::strip_cols(cols));
+    let tty_path = tty::name(1)?;
+
+    // Capture the info column once, before any terminal bytes are written, so a
+    // broken fastfetch is an error instead of a half-installed strip.
+    let available = geometry::strip_cols(cols);
+    let mut info = if args.no_fetch {
+        Vec::new()
+    } else {
+        let env = std::env::var("ASCIIFETCH_FASTFETCH").ok();
+        let backend = crate::backend::resolve(
+            args.backend,
+            env.as_deref(),
+            crate::backend::which,
+            crate::backend::probe_features,
+        );
+        let mut lines =
+            crate::backend::capture_info(backend.binary(), &args.fastfetch_passthrough())
+                .context("failed to capture the system info column (use --no-fetch to omit it)")?;
+        while lines.last().is_some_and(|line| line.trim().is_empty()) {
+            lines.pop();
+        }
+        lines
+    };
+    let natural = info
+        .iter()
+        .map(|line| ansi::visible_width(line))
+        .max()
+        .unwrap_or(0);
+    let natural = u16::try_from(natural).unwrap_or(u16::MAX);
+    let (width, info_w) = geometry::widths(available, natural, args.width);
+    if info_w == 0 {
+        info.clear();
+    } else {
+        for line in &mut info {
+            *line = ansi::clip_visible(line, usize::from(info_w));
+        }
+    }
+    if info.len() > usize::from(strip) {
+        eprintln!(
+            "asciifetch: the info is {} rows but the strip is {strip}; extra rows are hidden (try --strip-rows {})",
+            info.len(),
+            info.len()
+        );
+    }
     let cap = if let Some(height) = args.height {
         Some(height.min(strip))
     } else if args.width.is_some() {
@@ -59,15 +103,24 @@ pub fn run(args: &cli::Args, input: &Path, media: &MediaInfo) -> anyhow::Result<
     // A previous strip on this tty must be gone before the new region is set.
     stop_this_tty(false)?;
 
+    // The info column lives beside the painter registry entry; the painter
+    // reads it once and composes it with every frame.
+    let info_file = if info.is_empty() {
+        std::path::PathBuf::new()
+    } else {
+        registry::write_info(&tty_path, &info)?
+    };
+
     let mut out = io::stdout().lock();
     out.write_all(&escape::setup(rows, strip))?;
     out.flush()?;
     drop(out);
 
-    let tty_path = tty::name(1)?;
     let registry_path = registry::path(&tty_path);
     let argv = painter_argv(PainterArgs {
         entry: &prepared.dir,
+        info: &info_file,
+        art_width: width,
         strip,
         rows,
         cols,
@@ -79,6 +132,7 @@ pub fn run(args: &cli::Args, input: &Path, media: &MediaInfo) -> anyhow::Result<
     let mut child = match spawn(&argv) {
         Ok(child) => child,
         Err(err) => {
+            remove_info(&info_file);
             write_teardown(rows, strip);
             return Err(err);
         }
@@ -99,6 +153,7 @@ pub fn run(args: &cli::Args, input: &Path, media: &MediaInfo) -> anyhow::Result<
         unsafe {
             libc::kill(child.id() as i32, libc::SIGTERM);
         }
+        remove_info(&info_file);
         write_teardown(rows, strip);
         return Err(err);
     }
@@ -106,10 +161,17 @@ pub fn run(args: &cli::Args, input: &Path, media: &MediaInfo) -> anyhow::Result<
     std::thread::sleep(Duration::from_millis(30));
     if child.try_wait()?.is_some() {
         let _ = registry::remove_if_ours(&registry_path, entry.pid);
+        remove_info(&info_file);
         write_teardown(rows, strip);
         bail!("the painter exited immediately");
     }
     Ok(())
+}
+
+fn remove_info(path: &Path) {
+    if !path.as_os_str().is_empty() {
+        let _ = std::fs::remove_file(path);
+    }
 }
 
 /// Stop this terminal's painter; optionally repair a region left by a parent
@@ -142,6 +204,10 @@ pub fn check_foreground(foreground: i32, own: i32) -> anyhow::Result<()> {
 /// Everything the hidden painter needs from its parent.
 pub struct PainterArgs<'a> {
     pub entry: &'a Path,
+    /// Where the captured info column lives; empty when there is none.
+    pub info: &'a Path,
+    /// The art width the parent rendered at, so the info column never shifts.
+    pub art_width: u16,
     pub strip: u16,
     pub rows: u16,
     pub cols: u16,
@@ -156,6 +222,8 @@ pub fn painter_argv(args: PainterArgs<'_>) -> Vec<OsString> {
     vec![
         OsString::from("__painter"),
         args.entry.as_os_str().to_owned(),
+        args.info.as_os_str().to_owned(),
+        OsString::from(args.art_width.to_string()),
         OsString::from(args.strip.to_string()),
         OsString::from(args.rows.to_string()),
         OsString::from(args.cols.to_string()),
@@ -208,6 +276,8 @@ mod tests {
     fn painter_argv_is_hidden_and_positional() {
         let argv = painter_argv(PainterArgs {
             entry: Path::new("/e"),
+            info: Path::new("/r/x.info"),
+            art_width: 44,
             strip: 12,
             rows: 24,
             cols: 80,
@@ -225,6 +295,8 @@ mod tests {
             [
                 "__painter",
                 "/e",
+                "/r/x.info",
+                "44",
                 "12",
                 "24",
                 "80",

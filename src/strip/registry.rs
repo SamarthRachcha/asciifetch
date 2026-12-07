@@ -58,6 +58,27 @@ pub fn path_in(root: &Path, tty: &Path) -> PathBuf {
     root.join(format!("{stem}.json"))
 }
 
+/// The info column the painter for `tty` will draw.
+pub fn info_path(tty: &Path) -> PathBuf {
+    path(tty).with_extension("info")
+}
+
+/// Write the info column, creating the `0700` runtime directory.
+pub fn write_info(tty: &Path, lines: &[String]) -> anyhow::Result<PathBuf> {
+    let path = info_path(tty);
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("creating {}", parent.display()))?;
+        let mut perms = std::fs::metadata(parent)?.permissions();
+        perms.set_mode(0o700);
+        std::fs::set_permissions(parent, perms)?;
+    }
+    let mut text = lines.join("\n");
+    text.push('\n');
+    std::fs::write(&path, text).with_context(|| format!("writing {}", path.display()))?;
+    Ok(path)
+}
+
 /// Atomically write `entry`, creating `0700` parent directories.
 pub fn write(entry: &Entry, path: &Path) -> anyhow::Result<()> {
     if let Some(parent) = path.parent() {
@@ -169,12 +190,16 @@ pub fn active_keys() -> anyhow::Result<Vec<String>> {
 /// Stop this tty's painter. Returns whether a live painter was signalled.
 pub fn stop(path: &Path, tty: &Path) -> anyhow::Result<bool> {
     let Some(entry) = read(path)? else {
+        // No painter is registered; a leftover info column would only confuse
+        // the next run.
+        remove_info(path);
         return Ok(false);
     };
     if !is_live_painter(&entry, path) {
         // A crashed painter left a region behind: clear it and drop the entry.
         write_teardown(tty, &entry);
         remove_if_ours(path, entry.pid)?;
+        remove_info(path);
         return Ok(false);
     }
     // SAFETY: the pid was just validated as our painter.
@@ -204,7 +229,13 @@ pub fn stop(path: &Path, tty: &Path) -> anyhow::Result<bool> {
         libc::kill(current.pid as i32, libc::SIGKILL);
     }
     remove_if_ours(path, current.pid)?;
+    remove_info(path);
     Ok(true)
+}
+
+/// Drop the info column that sat beside a stopped painter's entry.
+fn remove_info(registry_path: &Path) {
+    let _ = std::fs::remove_file(registry_path.with_extension("info"));
 }
 
 /// Ask every live painter to exit and drop entries whose processes are gone.
@@ -225,6 +256,7 @@ pub fn stop_all() -> anyhow::Result<()> {
                 }
             } else {
                 let _ = std::fs::remove_file(&path);
+                remove_info(&path);
             }
         }
     }
@@ -263,6 +295,12 @@ mod tests {
             strip: 12,
             started_unix: 0,
         }
+    }
+
+    #[test]
+    fn the_info_file_sits_beside_the_registry_entry() {
+        let tty = Path::new("/dev/pts/3");
+        assert_eq!(info_path(tty), path(tty).with_extension("info"));
     }
 
     #[test]

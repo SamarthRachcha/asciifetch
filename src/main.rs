@@ -144,13 +144,7 @@ fn run_playback(
     let run_opts = RunOpts {
         // A zero interval would let the compat refresh gate spin every frame.
         info_interval_ms: u64::from(args.info_interval_ms.max(1)),
-        passthrough: args
-            .fastfetch_args
-            .as_deref()
-            .unwrap_or_default()
-            .split_whitespace()
-            .map(str::to_owned)
-            .collect(),
+        passthrough: args.fastfetch_passthrough(),
         no_fetch: args.no_fetch,
         no_key_exit: args.no_key_exit,
         loops,

@@ -35,6 +35,9 @@ pub enum Action {
 /// Command-line arguments of the hidden `__painter` entry point.
 pub struct Args {
     pub entry: PathBuf,
+    /// The info column captured by the parent; empty when there is none.
+    pub info: PathBuf,
+    pub art_width: u16,
     pub strip: u16,
     pub rows: u16,
     pub cols: u16,
@@ -61,6 +64,8 @@ where
 pub fn parse(argv: &[OsString]) -> anyhow::Result<Args> {
     let [
         entry,
+        info,
+        art_width,
         strip,
         rows,
         cols,
@@ -70,10 +75,12 @@ pub fn parse(argv: &[OsString]) -> anyhow::Result<Args> {
         registry,
     ] = argv
     else {
-        bail!("the painter expects 8 positional arguments");
+        bail!("the painter expects 10 positional arguments");
     };
     Ok(Args {
         entry: PathBuf::from(entry),
+        info: PathBuf::from(info),
+        art_width: number(art_width, "art_width")?,
         strip: number(strip, "strip")?,
         rows: number(rows, "rows")?,
         cols: number(cols, "cols")?,
@@ -84,9 +91,27 @@ pub fn parse(argv: &[OsString]) -> anyhow::Result<Args> {
     })
 }
 
+/// Everything `Painter::load` needs from the parent.
+pub struct LoadArgs<'a> {
+    pub entry: &'a Path,
+    pub info: &'a Path,
+    pub art_width: u16,
+    pub strip: u16,
+    pub rows: u16,
+    pub cols: u16,
+    pub start_pgrp: i32,
+    pub shell_pgrp: i32,
+    pub loops: u32,
+}
+
 /// Animation state plus the frame bytes to paint.
 pub struct Painter {
     entry: PathBuf,
+    /// The captured info column, laid out beside the art on every frame.
+    info: Vec<String>,
+    /// The art width the parent rendered at; art lines are padded to it so the
+    /// info column never moves between frames.
+    art_width: u16,
     frame_count: u32,
     fps: f32,
     strip: u16,
@@ -107,16 +132,9 @@ pub struct Painter {
 }
 
 impl Painter {
-    /// Load the first frame and the manifest a parent prepared.
-    pub fn load(
-        entry: &Path,
-        strip: u16,
-        rows: u16,
-        cols: u16,
-        start_pgrp: i32,
-        shell_pgrp: i32,
-        loops: u32,
-    ) -> anyhow::Result<Painter> {
+    /// Load the first frame, the manifest, and the parent's info column.
+    pub fn load(args: LoadArgs<'_>) -> anyhow::Result<Painter> {
+        let entry = args.entry;
         let manifest_path = entry.join("manifest.json");
         let bytes = std::fs::read(&manifest_path)
             .with_context(|| format!("failed to read {}", manifest_path.display()))?;
@@ -132,24 +150,52 @@ impl Painter {
         let first = std::fs::read(frames::frame_path(entry, 0))?;
         let lines = frames::split_lines(&String::from_utf8_lossy(&first));
         let art_rows = u16::try_from(lines.len()).unwrap_or(u16::MAX);
-        let art_cols = lines
-            .iter()
-            .map(|line| ansi::visible_width(line))
-            .max()
-            .unwrap_or(0);
-        let art_cols = u16::try_from(art_cols).unwrap_or(u16::MAX);
+
+        let info = read_info(args.info);
+        let info_rows = u16::try_from(info.len()).unwrap_or(u16::MAX);
+        let info_cols = u16::try_from(
+            info.iter()
+                .map(|line| ansi::visible_width(line))
+                .max()
+                .unwrap_or(0),
+        )
+        .unwrap_or(u16::MAX);
+        let block_rows = art_rows.max(info_rows);
+        // With no info the strip stays centred on the art itself; with info the
+        // art is padded to the render width so the column beside it never moves.
+        let art_cols = if info.is_empty() {
+            u16::try_from(
+                lines
+                    .iter()
+                    .map(|line| ansi::visible_width(line))
+                    .max()
+                    .unwrap_or(0),
+            )
+            .unwrap_or(u16::MAX)
+        } else {
+            args.art_width
+        };
+        let block_cols = if info.is_empty() {
+            art_cols
+        } else {
+            art_cols
+                .saturating_add(geometry::INFO_GAP)
+                .saturating_add(info_cols)
+        };
 
         Ok(Painter {
             entry: entry.to_path_buf(),
+            info,
+            art_width: args.art_width,
             frame_count: manifest.frame_count,
             fps: manifest.fps,
-            strip,
-            rows,
-            cols,
-            start_pgrp,
-            shell_pgrp,
-            loops,
-            layout: geometry::layout(strip, cols, art_rows, art_cols),
+            strip: args.strip,
+            rows: args.rows,
+            cols: args.cols,
+            start_pgrp: args.start_pgrp,
+            shell_pgrp: args.shell_pgrp,
+            loops: args.loops,
+            layout: geometry::layout(args.strip, args.cols, block_rows, block_cols),
             last_index: None,
             anim_ms: 0,
             last_now_ms: 0,
@@ -239,14 +285,38 @@ impl Painter {
         let frame = (index % u64::from(self.frame_count)) as u32;
         let bytes = std::fs::read(frames::frame_path(&self.entry, frame))?;
         let lines = frames::split_lines(&String::from_utf8_lossy(&bytes));
+        let composed = self.composed(&lines);
         let width = usize::from(self.cols.saturating_sub(self.layout.left));
-        let clipped: Vec<String> = lines
+        let clipped: Vec<String> = composed
             .iter()
             .map(|line| ansi::clip_visible(line, width))
             .collect();
         let refs: Vec<&str> = clipped.iter().map(String::as_str).collect();
         Ok(escape::frame(self.rows, self.strip, self.layout, &refs))
     }
+
+    /// Pad every art line to one width so the info column never moves, then
+    /// merge the info beside it.
+    fn composed(&self, art: &[String]) -> Vec<String> {
+        if self.info.is_empty() {
+            return art.to_vec();
+        }
+        let width = usize::from(self.art_width);
+        let padded: Vec<String> = art
+            .iter()
+            .map(|line| ansi::clip_visible(&ansi::pad_right(line, width), width))
+            .collect();
+        crate::backend::compat::compose(&padded, &self.info, usize::from(geometry::INFO_GAP))
+    }
+}
+
+fn read_info(path: &Path) -> Vec<String> {
+    if path.as_os_str().is_empty() {
+        return Vec::new();
+    }
+    std::fs::read_to_string(path)
+        .map(|text| frames::split_lines(&text))
+        .unwrap_or_default()
 }
 
 /// Run until stopped, resized, signalled, or the loops run out.
@@ -257,15 +327,17 @@ pub fn run(args: Args) -> anyhow::Result<i32> {
             .with_context(|| format!("failed to handle signal {signal}"))?;
     }
 
-    let mut painter = Painter::load(
-        &args.entry,
-        args.strip,
-        args.rows,
-        args.cols,
-        args.start_pgrp,
-        args.shell_pgrp,
-        args.loops,
-    )?;
+    let mut painter = Painter::load(LoadArgs {
+        entry: &args.entry,
+        info: &args.info,
+        art_width: args.art_width,
+        strip: args.strip,
+        rows: args.rows,
+        cols: args.cols,
+        start_pgrp: args.start_pgrp,
+        shell_pgrp: args.shell_pgrp,
+        loops: args.loops,
+    })?;
     let start = Instant::now();
     let expected = (args.rows, args.cols);
     let mut resized = false;
@@ -310,6 +382,7 @@ pub fn run(args: Args) -> anyhow::Result<i32> {
     let _ = out.write_all(&tail).and_then(|()| out.flush());
     drop(out);
     let _ = registry::remove_if_ours(&args.registry, std::process::id());
+    super::remove_info(&args.info);
     Ok(0)
 }
 
@@ -331,8 +404,82 @@ mod tests {
     fn painter() -> (tempfile::TempDir, Painter) {
         let dir = tempfile::tempdir().unwrap();
         write_fixture(dir.path());
-        let p = Painter::load(dir.path(), 2, 24, 80, 100, 0, 0).unwrap();
+        let p = load(dir.path(), 2, 24, 80, 100, 0, 0).unwrap();
         (dir, p)
+    }
+
+    fn load(
+        dir: &Path,
+        strip: u16,
+        rows: u16,
+        cols: u16,
+        start_pgrp: i32,
+        shell_pgrp: i32,
+        loops: u32,
+    ) -> anyhow::Result<Painter> {
+        Painter::load(LoadArgs {
+            entry: dir,
+            info: Path::new(""),
+            art_width: 2,
+            strip,
+            rows,
+            cols,
+            start_pgrp,
+            shell_pgrp,
+            loops,
+        })
+    }
+
+    fn with_info(lines: &str) -> (tempfile::TempDir, Painter) {
+        let dir = tempfile::tempdir().unwrap();
+        write_fixture(dir.path());
+        let info = dir.path().join("info.txt");
+        std::fs::write(&info, lines).unwrap();
+        let p = Painter::load(LoadArgs {
+            entry: dir.path(),
+            info: &info,
+            art_width: 2,
+            strip: 2,
+            rows: 24,
+            cols: 80,
+            start_pgrp: 100,
+            shell_pgrp: 0,
+            loops: 0,
+        })
+        .unwrap();
+        (dir, p)
+    }
+
+    #[test]
+    fn the_info_is_composed_beside_every_frame() {
+        let (_dir, p) = with_info("INFO1\nINFO2\n");
+        assert_eq!(
+            p.composed(&["aa".to_string()]),
+            vec!["aa  INFO1", "    INFO2"]
+        );
+    }
+
+    #[test]
+    fn the_info_column_does_not_move_between_frames() {
+        let (_dir, p) = with_info("INFO1\n");
+        let narrow = p.composed(&["b".to_string()]);
+        let wide = p.composed(&["aaaa".to_string()]);
+        let at = |line: &str| {
+            // A truncated art line keeps a trailing SGR reset, so measure the
+            // visible prefix rather than a byte offset.
+            let prefix = &line[..line.find("INFO1").unwrap()];
+            ansi::visible_width(prefix)
+        };
+        // Visible column: art width 2 plus the gap.
+        assert_eq!(at(&narrow[0]), usize::from(geometry::INFO_GAP) + 2);
+        assert_eq!(at(&wide[0]), at(&narrow[0]));
+    }
+
+    #[test]
+    fn a_missing_info_file_keeps_the_art_centred() {
+        let (_dir, p) = painter();
+        assert_eq!(p.layout, geometry::layout(2, 80, 2, 2));
+        assert!(p.info.is_empty());
     }
 
     #[test]
@@ -350,7 +497,7 @@ mod tests {
     fn finite_loops_exit_after_the_last_frame() {
         let dir = tempfile::tempdir().unwrap();
         write_fixture(dir.path());
-        let mut p = Painter::load(dir.path(), 2, 24, 80, 100, 0, 1).unwrap();
+        let mut p = load(dir.path(), 2, 24, 80, 100, 0, 1).unwrap();
         let _ = p.tick(0, 100, (24, 80));
         let _ = p.tick(500, 100, (24, 80));
         assert_eq!(p.tick(1000, 100, (24, 80)), vec![Action::Exit]);
@@ -402,7 +549,7 @@ mod tests {
     fn the_reported_shell_group_is_never_re_adopted() {
         let dir = tempfile::tempdir().unwrap();
         write_fixture(dir.path());
-        let mut p = Painter::load(dir.path(), 2, 24, 80, 100, 200, 0).unwrap();
+        let mut p = load(dir.path(), 2, 24, 80, 100, 200, 0).unwrap();
         // The parent is still foreground: paint frame 0 right away.
         assert!(matches!(
             p.tick(0, 100, (24, 80)).as_slice(),
@@ -423,7 +570,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         write_fixture(dir.path());
         // Two frames at 2 fps: the loop ends once 1000 ms of active time pass.
-        let mut p = Painter::load(dir.path(), 2, 24, 80, 100, 200, 1).unwrap();
+        let mut p = load(dir.path(), 2, 24, 80, 100, 200, 1).unwrap();
         let _ = p.tick(0, 200, (24, 80));
         // A long command runs; none of its time may count.
         assert_eq!(

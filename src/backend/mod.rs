@@ -47,6 +47,14 @@ pub struct RunOpts {
 }
 
 impl Backend {
+    /// The fastfetch binary this backend drives; strip mode captures its info.
+    pub fn binary(&self) -> &Path {
+        match self {
+            Backend::Native { fastfetch_anim } => fastfetch_anim,
+            Backend::Compat { fastfetch } => fastfetch,
+        }
+    }
+
     /// Play the cached render in `dir` until it ends or the user quits.
     pub fn run(
         &self,
@@ -243,7 +251,10 @@ fn final_frame_index(frame_count: u32) -> Option<u32> {
 ///
 /// Failures are errors: silently showing an empty column would hide a broken
 /// `fastfetch` install.
-fn capture_info(fastfetch: &Path, passthrough: &[String]) -> anyhow::Result<Vec<String>> {
+pub(crate) fn capture_info(
+    fastfetch: &Path,
+    passthrough: &[String],
+) -> anyhow::Result<Vec<String>> {
     let output = compat::info_command(fastfetch, compat::color_enabled(), passthrough)
         .output()
         .with_context(|| format!("failed to run {}", fastfetch.display()))?;
