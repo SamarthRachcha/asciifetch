@@ -547,6 +547,31 @@ fn the_painter_keeps_painting_after_a_foreground_job() {
 }
 
 #[test]
+fn a_forking_wrapper_keeps_the_strip_alive() {
+    let h = Harness::new();
+    // A wrapper that stays alive after us leaves us in *its* process group, not
+    // the shell's. Once it exits, the painter must adopt the shell instead of
+    // pausing forever on the dead job's group.
+    let line = format!(
+        "sh -c '\"$@\"; true' _ {}",
+        h.line_for(&["--fps", "4", "--loop", "0"])
+    );
+    let (bytes, status) = h.run_line(&line, Duration::from_millis(600));
+    assert_eq!(
+        status.code(),
+        Some(0),
+        "the wrapper failed:\n{}",
+        String::from_utf8_lossy(&bytes)
+    );
+    let more = h.drain(Duration::from_millis(600));
+    assert!(
+        contains(&more, b"\x1b7"),
+        "no frames after the wrapper exited:\n{}",
+        String::from_utf8_lossy(&more)
+    );
+}
+
+#[test]
 fn a_dumb_terminal_is_refused() {
     let h = Harness::new();
     let line = format!("TERM=dumb {}", h.line_for(&["--loop", "0"]));

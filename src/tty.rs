@@ -59,21 +59,29 @@ pub fn process_group() -> i32 {
     unsafe { libc::getpgrp() }
 }
 
+/// The shell's process group, or `None` when the parent is in our own group.
+///
+/// With job control the shell puts us in a fresh foreground group, so the group
+/// we must hand the tty back to is our parent's. A wrapper that forks (`sh -c
+/// '…; …'`, a script, `nix run`) stays in *our* group though, and its group is
+/// not the one the tty returns to. `None` then tells the painter to adopt the
+/// next foreground group it sees instead of pausing forever on a dead job.
+pub fn shell_group(our_pgrp: i32, parent_pgrp: i32) -> Option<i32> {
+    (parent_pgrp > 0 && parent_pgrp != our_pgrp).then_some(parent_pgrp)
+}
+
 /// The process group of the process that started us — the shell, when we were
 /// launched from an interactive one.
 ///
-/// That is *not* the same as `process_group()`: with job control the shell puts
-/// us in a fresh foreground group, so the group we must hand the tty back to is
-/// our parent's. `None` means the parent is gone or the lookup failed, and the
-/// painter should fall back to adopting the next foreground group it sees.
+/// `None` means the parent is gone, the lookup failed, or the parent shares our
+/// group; the painter then falls back to adopting the next foreground group.
 pub fn parent_process_group() -> Option<i32> {
     // SAFETY: `getppid` and `getpgid` only read kernel state.
     let parent = unsafe { libc::getppid() };
     if parent <= 0 {
         return None;
     }
-    let pgrp = unsafe { libc::getpgid(parent) };
-    (pgrp > 0).then_some(pgrp)
+    shell_group(process_group(), unsafe { libc::getpgid(parent) })
 }
 
 #[cfg(test)]
@@ -101,5 +109,13 @@ mod tests {
         if let Some(pgrp) = parent_process_group() {
             assert!(pgrp > 0);
         }
+    }
+
+    #[test]
+    fn the_shell_group_is_the_first_ancestor_outside_our_group() {
+        assert_eq!(shell_group(100, 200), Some(200));
+        assert_eq!(shell_group(100, 100), None);
+        assert_eq!(shell_group(100, 0), None);
+        assert_eq!(shell_group(100, -1), None);
     }
 }
