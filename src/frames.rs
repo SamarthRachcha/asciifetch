@@ -9,6 +9,7 @@ use crate::cli;
 use crate::manifest::Manifest;
 use crate::probe::MediaInfo;
 use crate::render::{self, RenderOptions};
+use crate::strip::registry;
 
 /// A render that is ready to play.
 pub struct Prepared {
@@ -40,15 +41,14 @@ pub fn render_options(
     }
 }
 
-/// Look up or render `input`, protecting `extra_protected` keys (renders live
-/// painters are using) from the cache sweep.
+/// Look up or render `input`. Live painters' cached renders and the key about
+/// to be used are protected from the cache sweep, on every playback path.
 pub fn prepare(
     input: &Path,
     media: &MediaInfo,
     opts: &RenderOptions,
     no_cache: bool,
     cache_max: u64,
-    extra_protected: &[String],
 ) -> anyhow::Result<Prepared> {
     // The cache key must change when either renderer tool changes, or an
     // upgrade would keep serving frames made by the old version.
@@ -71,7 +71,8 @@ pub fn prepare(
         });
     }
 
-    let mut protected: Vec<&str> = extra_protected.iter().map(String::as_str).collect();
+    let active = registry::active_keys()?;
+    let mut protected: Vec<&str> = active.iter().map(String::as_str).collect();
     protected.push(&key);
     cache::sweep(cache_max, &protected)?;
 

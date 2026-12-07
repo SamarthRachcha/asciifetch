@@ -54,14 +54,7 @@ pub fn run(args: &cli::Args, input: &Path, media: &MediaInfo) -> anyhow::Result<
 
     let fps = args.fps.unwrap_or(media.fps.min(30.0)).max(0.001);
     let opts = frames::render_options(args, width, None, cap, fps);
-    let prepared = frames::prepare(
-        input,
-        media,
-        &opts,
-        args.no_cache,
-        args.cache_max_size,
-        &registry::active_keys()?,
-    )?;
+    let prepared = frames::prepare(input, media, &opts, args.no_cache, args.cache_max_size)?;
 
     // A previous strip on this tty must be gone before the new region is set.
     stop_this_tty(false)?;
@@ -73,15 +66,16 @@ pub fn run(args: &cli::Args, input: &Path, media: &MediaInfo) -> anyhow::Result<
 
     let tty_path = tty::name(1)?;
     let registry_path = registry::path(&tty_path);
-    let argv = painter_argv(
-        &prepared.dir,
+    let argv = painter_argv(PainterArgs {
+        entry: &prepared.dir,
         strip,
         rows,
         cols,
-        tty::process_group(),
-        args.loops,
-        &registry_path,
-    );
+        start_pgrp: tty::process_group(),
+        shell_pgrp: tty::parent_process_group().unwrap_or(0),
+        loops: args.loops,
+        registry: &registry_path,
+    });
     let mut child = match spawn(&argv) {
         Ok(child) => child,
         Err(err) => {
@@ -145,25 +139,30 @@ pub fn check_foreground(foreground: i32, own: i32) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Everything the hidden painter needs from its parent.
+pub struct PainterArgs<'a> {
+    pub entry: &'a Path,
+    pub strip: u16,
+    pub rows: u16,
+    pub cols: u16,
+    pub start_pgrp: i32,
+    pub shell_pgrp: i32,
+    pub loops: u32,
+    pub registry: &'a Path,
+}
+
 /// The exact argv the parent re-execs itself with.
-pub fn painter_argv(
-    entry: &Path,
-    strip: u16,
-    rows: u16,
-    cols: u16,
-    start_pgrp: i32,
-    loops: u32,
-    registry: &Path,
-) -> Vec<OsString> {
+pub fn painter_argv(args: PainterArgs<'_>) -> Vec<OsString> {
     vec![
         OsString::from("__painter"),
-        entry.as_os_str().to_owned(),
-        OsString::from(strip.to_string()),
-        OsString::from(rows.to_string()),
-        OsString::from(cols.to_string()),
-        OsString::from(start_pgrp.to_string()),
-        OsString::from(loops.to_string()),
-        registry.as_os_str().to_owned(),
+        args.entry.as_os_str().to_owned(),
+        OsString::from(args.strip.to_string()),
+        OsString::from(args.rows.to_string()),
+        OsString::from(args.cols.to_string()),
+        OsString::from(args.start_pgrp.to_string()),
+        OsString::from(args.shell_pgrp.to_string()),
+        OsString::from(args.loops.to_string()),
+        args.registry.as_os_str().to_owned(),
     ]
 }
 
@@ -207,14 +206,33 @@ mod tests {
 
     #[test]
     fn painter_argv_is_hidden_and_positional() {
-        let argv = painter_argv(Path::new("/e"), 12, 24, 80, 777, 0, Path::new("/r/x.json"));
+        let argv = painter_argv(PainterArgs {
+            entry: Path::new("/e"),
+            strip: 12,
+            rows: 24,
+            cols: 80,
+            start_pgrp: 777,
+            shell_pgrp: 778,
+            loops: 0,
+            registry: Path::new("/r/x.json"),
+        });
         let text: Vec<_> = argv
             .iter()
             .map(|a| a.to_string_lossy().into_owned())
             .collect();
         assert_eq!(
             text,
-            ["__painter", "/e", "12", "24", "80", "777", "0", "/r/x.json"]
+            [
+                "__painter",
+                "/e",
+                "12",
+                "24",
+                "80",
+                "777",
+                "778",
+                "0",
+                "/r/x.json"
+            ]
         );
     }
 

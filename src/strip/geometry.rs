@@ -13,7 +13,7 @@ use anyhow::bail;
 /// refused.
 pub fn strip_rows(rows: u16, requested: Option<u16>) -> anyhow::Result<u16> {
     if rows < 5 {
-        bail!("the terminal is too short for a strip (needs at least 5 rows)");
+        bail!("the terminal is too short for a strip (needs at least 5 rows; use --full)");
     }
     if let Some(n) = requested
         && n < 3

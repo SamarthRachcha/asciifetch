@@ -92,7 +92,13 @@ effect in strip mode, and `--no-cache` is refused unless you add `--full`.
 
 The strip is screen furniture, not a separate window: `clear` and `Ctrl-L` keep
 the shell usable but move new output to the top of the region, and closing the
-tab or resizing ends it. If a painter is killed with `kill -9`, run
+tab or resizing ends it. Foreground commands and full-screen apps that use the
+alternate screen (`vim`, `nano`, `less`, `watch`) get the screen back and the
+strip resumes when they exit; the painter keeps the region reserved rather than
+releasing it, so a command's output and your prompt stay above the art. A
+program that draws full screen *without* the alternate screen and ignores the
+region (for example `top`) can push the prompt into the strip area; press
+`Ctrl-L` to redraw it, or `--stop`. If a painter is killed with `kill -9`, run
 `asciifetch --stop` (or `reset`) to clear the leftover scroll region. A terminal
 with `TOSTOP` set is unsupported.
 
@@ -138,8 +144,8 @@ asciifetch --cache-max-size 512M example.mp4
 asciifetch --no-cache --full example.mp4   # render to a temporary directory
 ```
 
-`--clear-cache` first stops any live painter on the terminal, so frames are
-never deleted out from under a running strip.
+`--clear-cache` first stops every registered painter, so frames are never
+deleted out from under a running strip (on this terminal or another).
 
 ## Exit codes
 

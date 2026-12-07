@@ -6,6 +6,7 @@
 //! `SIGKILL`.
 
 use std::io::Write as _;
+use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -173,7 +174,7 @@ pub fn stop(path: &Path, tty: &Path) -> anyhow::Result<bool> {
     if !is_live_painter(&entry, path) {
         // A crashed painter left a region behind: clear it and drop the entry.
         write_teardown(tty, &entry);
-        let _ = std::fs::remove_file(path);
+        remove_if_ours(path, entry.pid)?;
         return Ok(false);
     }
     // SAFETY: the pid was just validated as our painter.
@@ -181,17 +182,28 @@ pub fn stop(path: &Path, tty: &Path) -> anyhow::Result<bool> {
         libc::kill(entry.pid as i32, libc::SIGTERM);
     }
     for _ in 0..100 {
-        if !path.exists() {
-            return Ok(true);
+        match read(path)? {
+            // The painter cleaned up after itself.
+            None => return Ok(true),
+            // A newer painter replaced the entry: it is not ours to stop.
+            Some(current) if current.pid != entry.pid => return Ok(true),
+            Some(_) => std::thread::sleep(Duration::from_millis(20)),
         }
-        std::thread::sleep(Duration::from_millis(20));
     }
-    write_teardown(tty, &entry);
+    // Re-read before forcing: a concurrent start may have taken the slot while
+    // SIGTERM was pending, and that new painter must survive this `--stop`.
+    let Some(current) = read(path)? else {
+        return Ok(true);
+    };
+    if current.pid != entry.pid || !is_live_painter(&current, path) {
+        return Ok(true);
+    }
+    write_teardown(tty, &current);
     // SAFETY: still our painter after SIGTERM failed to stop it.
     unsafe {
-        libc::kill(entry.pid as i32, libc::SIGKILL);
+        libc::kill(current.pid as i32, libc::SIGKILL);
     }
-    let _ = std::fs::remove_file(path);
+    remove_if_ours(path, current.pid)?;
     Ok(true)
 }
 
@@ -220,12 +232,20 @@ pub fn stop_all() -> anyhow::Result<()> {
 }
 
 fn write_teardown(tty: &Path, entry: &Entry) {
-    let bytes = escape::teardown(entry.rows, entry.strip);
-    let _ = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(tty)
-        .and_then(|mut file| file.write_all(&bytes).and_then(|()| file.flush()));
+    let Ok(mut file) = std::fs::OpenOptions::new().read(true).write(true).open(tty) else {
+        return;
+    };
+    // The terminal may have shrunk since the entry was written; never address
+    // rows that no longer exist.
+    let (rows, strip) = match crate::tty::size(file.as_raw_fd()) {
+        Ok((_, rows)) => {
+            let strip = entry.strip.min(rows.saturating_sub(1)).max(1);
+            (rows, strip)
+        }
+        Err(_) => (entry.rows, entry.strip),
+    };
+    let bytes = escape::teardown(rows, strip);
+    let _ = file.write_all(&bytes).and_then(|()| file.flush());
 }
 
 #[cfg(test)]

@@ -39,6 +39,8 @@ pub struct Args {
     pub rows: u16,
     pub cols: u16,
     pub start_pgrp: i32,
+    /// The shell's process group, or 0 when the parent could not report it.
+    pub shell_pgrp: i32,
     pub loops: u32,
     pub registry: PathBuf,
 }
@@ -57,8 +59,18 @@ where
 
 /// Parse the positional painter arguments (without the `__painter` marker).
 pub fn parse(argv: &[OsString]) -> anyhow::Result<Args> {
-    let [entry, strip, rows, cols, start_pgrp, loops, registry] = argv else {
-        bail!("the painter expects 7 positional arguments");
+    let [
+        entry,
+        strip,
+        rows,
+        cols,
+        start_pgrp,
+        shell_pgrp,
+        loops,
+        registry,
+    ] = argv
+    else {
+        bail!("the painter expects 8 positional arguments");
     };
     Ok(Args {
         entry: PathBuf::from(entry),
@@ -66,6 +78,7 @@ pub fn parse(argv: &[OsString]) -> anyhow::Result<Args> {
         rows: number(rows, "rows")?,
         cols: number(cols, "cols")?,
         start_pgrp: number(start_pgrp, "start_pgrp")?,
+        shell_pgrp: number(shell_pgrp, "shell_pgrp")?,
         loops: number(loops, "loops")?,
         registry: PathBuf::from(registry),
     })
@@ -80,11 +93,17 @@ pub struct Painter {
     rows: u16,
     cols: u16,
     start_pgrp: i32,
+    /// 0 until the shell's group is known; the painter then falls back to
+    /// adopting the first group that takes the tty from the parent.
+    shell_pgrp: i32,
     loops: u32,
     layout: geometry::Layout,
     last_index: Option<u64>,
+    /// Milliseconds spent active. Time spent paused is excluded so a command
+    /// run does not consume a finite `--loop` budget.
+    anim_ms: u64,
+    last_now_ms: u64,
     paused: bool,
-    shell_pgrp: Option<i32>,
 }
 
 impl Painter {
@@ -95,6 +114,7 @@ impl Painter {
         rows: u16,
         cols: u16,
         start_pgrp: i32,
+        shell_pgrp: i32,
         loops: u32,
     ) -> anyhow::Result<Painter> {
         let manifest_path = entry.join("manifest.json");
@@ -127,11 +147,13 @@ impl Painter {
             rows,
             cols,
             start_pgrp,
+            shell_pgrp,
             loops,
             layout: geometry::layout(strip, cols, art_rows, art_cols),
             last_index: None,
+            anim_ms: 0,
+            last_now_ms: 0,
             paused: false,
-            shell_pgrp: None,
         })
     }
 
@@ -140,43 +162,58 @@ impl Painter {
         if size != (self.rows, self.cols) {
             return vec![Action::Exit];
         }
+        let delta = now_ms.saturating_sub(self.last_now_ms);
+        self.last_now_ms = now_ms;
 
-        // The parent is the foreground group by construction; the first other
-        // positive group is the shell that took the tty back.
-        if self.shell_pgrp.is_none() && pgrp > 0 && pgrp != self.start_pgrp {
-            self.shell_pgrp = Some(pgrp);
-            self.paused = false;
-            return self.paint(now_ms);
-        }
-
-        let at_shell = self.shell_pgrp.is_none_or(|shell| pgrp == shell);
-        if !at_shell {
-            if self.paused {
-                return vec![Action::Sleep(PAUSE_POLL)];
-            }
+        let shell = self.shell_pgrp(pgrp);
+        let active = match shell {
+            // The parent is the foreground group by construction until it
+            // exits, so paint frame 0 immediately instead of leaving the strip
+            // blank for the first poll interval.
+            Some(shell) => pgrp == shell || pgrp == self.start_pgrp,
+            // The parent is still the foreground group by construction; paint
+            // until it exits and the shell takes the tty back.
+            None => pgrp == self.start_pgrp,
+        };
+        if !active {
+            // Do not release the scroll region here. The shell keeps writing
+            // inside its region while a command runs; releasing the margins
+            // would let that output (and the next prompt) land in the strip
+            // rows, which the first resume frame would then erase.
             self.paused = true;
-            return vec![
-                Action::Write(escape::release().to_vec()),
-                Action::Sleep(PAUSE_POLL),
-            ];
-        }
-        if self.paused {
-            self.paused = false;
-            return self.paint(now_ms);
+            return vec![Action::Sleep(PAUSE_POLL)];
         }
 
-        let index = geometry::frame_index(now_ms, self.fps);
+        let was_paused = self.paused;
+        self.paused = false;
+        self.anim_ms = self.anim_ms.saturating_add(delta);
+
+        let index = geometry::frame_index(self.anim_ms, self.fps);
         if self.past_the_last_loop(index) {
             return vec![Action::Exit];
         }
-        if self.last_index == Some(index) {
-            return vec![Action::Sleep(self.sleep_for(index, now_ms))];
+        // A resume always repaints: the strip may have been cleared by `clear`
+        // or the region reset by the foreground program.
+        if !was_paused && self.last_index == Some(index) {
+            return vec![Action::Sleep(self.sleep_for(index, self.anim_ms))];
         }
-        self.paint(now_ms)
+        self.paint(index)
     }
 
-    fn paint(&mut self, now_ms: u64) -> Vec<Action> {
-        let index = geometry::frame_index(now_ms, self.fps);
+    /// The shell's group: reported by the parent when possible, otherwise
+    /// adopted the first time the tty's foreground group changes.
+    fn shell_pgrp(&mut self, pgrp: i32) -> Option<i32> {
+        if self.shell_pgrp > 0 {
+            return Some(self.shell_pgrp);
+        }
+        if pgrp > 0 && pgrp != self.start_pgrp {
+            self.shell_pgrp = pgrp;
+            return Some(pgrp);
+        }
+        None
+    }
+
+    fn paint(&mut self, index: u64) -> Vec<Action> {
         if self.past_the_last_loop(index) {
             return vec![Action::Exit];
         }
@@ -193,9 +230,9 @@ impl Painter {
         self.loops > 0 && index >= u64::from(self.frame_count) * u64::from(self.loops)
     }
 
-    fn sleep_for(&self, index: u64, now_ms: u64) -> Duration {
+    fn sleep_for(&self, index: u64, anim_ms: u64) -> Duration {
         let next_ms = (((index + 1) as f64) * 1000.0 / f64::from(self.fps)).ceil() as u64;
-        Duration::from_millis(next_ms.saturating_sub(now_ms).min(MAX_SLEEP_MS))
+        Duration::from_millis(next_ms.saturating_sub(anim_ms).min(MAX_SLEEP_MS))
     }
 
     fn frame_bytes(&self, index: u64) -> anyhow::Result<Vec<u8>> {
@@ -226,6 +263,7 @@ pub fn run(args: Args) -> anyhow::Result<i32> {
         args.rows,
         args.cols,
         args.start_pgrp,
+        args.shell_pgrp,
         args.loops,
     )?;
     let start = Instant::now();
@@ -278,7 +316,6 @@ pub fn run(args: Args) -> anyhow::Result<i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Duration;
 
     fn write_fixture(dir: &std::path::Path) {
         std::fs::create_dir(dir.join("frames")).unwrap();
@@ -294,7 +331,7 @@ mod tests {
     fn painter() -> (tempfile::TempDir, Painter) {
         let dir = tempfile::tempdir().unwrap();
         write_fixture(dir.path());
-        let p = Painter::load(dir.path(), 2, 24, 80, 100, 0).unwrap();
+        let p = Painter::load(dir.path(), 2, 24, 80, 100, 0, 0).unwrap();
         (dir, p)
     }
 
@@ -313,7 +350,7 @@ mod tests {
     fn finite_loops_exit_after_the_last_frame() {
         let dir = tempfile::tempdir().unwrap();
         write_fixture(dir.path());
-        let mut p = Painter::load(dir.path(), 2, 24, 80, 100, 1).unwrap();
+        let mut p = Painter::load(dir.path(), 2, 24, 80, 100, 0, 1).unwrap();
         let _ = p.tick(0, 100, (24, 80));
         let _ = p.tick(500, 100, (24, 80));
         assert_eq!(p.tick(1000, 100, (24, 80)), vec![Action::Exit]);
@@ -324,24 +361,90 @@ mod tests {
         let (_dir, mut p) = painter();
         // Parent is still the foreground group.
         let _ = p.tick(0, 100, (24, 80));
-        // Parent exits; the shell reclaims the tty. Adopt 200 and repaint.
+        // Parent exits; the shell reclaims the tty. The frame is already on
+        // screen, so adoption just adopts the group.
         assert!(matches!(
             p.tick(10, 200, (24, 80)).as_slice(),
-            [Action::Write(_)]
+            [Action::Sleep(_)]
         ));
-        // vim takes the foreground: pause once and reset the margins.
-        assert_eq!(
-            p.tick(20, 300, (24, 80)),
-            vec![
-                Action::Write(b"\x1b7\x1b[r\x1b8".to_vec()),
-                Action::Sleep(Duration::from_millis(50))
-            ]
-        );
+        // vim takes the foreground: pause without writing anything.
+        assert!(matches!(
+            p.tick(20, 300, (24, 80)).as_slice(),
+            [Action::Sleep(_)]
+        ));
         // Back at the shell: repaint immediately.
         assert!(matches!(
             p.tick(30, 200, (24, 80)).as_slice(),
             [Action::Write(_)]
         ));
+    }
+
+    #[test]
+    fn a_pause_never_releases_the_scroll_region() {
+        let (_dir, mut p) = painter();
+        let _ = p.tick(0, 100, (24, 80));
+        let _ = p.tick(10, 200, (24, 80));
+        // Repeated paused ticks write nothing: the shell keeps its region.
+        assert_eq!(p.tick(20, 300, (24, 80)), vec![Action::Sleep(PAUSE_POLL)]);
+        assert_eq!(p.tick(70, 300, (24, 80)), vec![Action::Sleep(PAUSE_POLL)]);
+        // Resuming repaints frame bytes that only address strip rows.
+        match p.tick(120, 200, (24, 80)).as_slice() {
+            [Action::Write(bytes)] => {
+                assert!(bytes.starts_with(b"\x1b7"));
+                assert!(!bytes.windows(3).any(|w| w == b"\x1b[r"));
+                assert!(bytes.windows(4).any(|w| w == b"\x1b[1;"));
+            }
+            other => panic!("expected one frame, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn the_reported_shell_group_is_never_re_adopted() {
+        let dir = tempfile::tempdir().unwrap();
+        write_fixture(dir.path());
+        let mut p = Painter::load(dir.path(), 2, 24, 80, 100, 200, 0).unwrap();
+        // The parent is still foreground: paint frame 0 right away.
+        assert!(matches!(
+            p.tick(0, 100, (24, 80)).as_slice(),
+            [Action::Write(_)]
+        ));
+        // A command gets the tty before the shell is ever sampled: stay paused
+        // instead of adopting that command as the shell.
+        assert_eq!(p.tick(50, 300, (24, 80)), vec![Action::Sleep(PAUSE_POLL)]);
+        // The real shell: paint.
+        assert!(matches!(
+            p.tick(100, 200, (24, 80)).as_slice(),
+            [Action::Write(_)]
+        ));
+    }
+
+    #[test]
+    fn a_pause_does_not_consume_the_loop_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        write_fixture(dir.path());
+        // Two frames at 2 fps: the loop ends once 1000 ms of active time pass.
+        let mut p = Painter::load(dir.path(), 2, 24, 80, 100, 200, 1).unwrap();
+        let _ = p.tick(0, 200, (24, 80));
+        // A long command runs; none of its time may count.
+        assert_eq!(
+            p.tick(10_000, 300, (24, 80)),
+            vec![Action::Sleep(PAUSE_POLL)]
+        );
+        assert_eq!(
+            p.tick(60_000, 300, (24, 80)),
+            vec![Action::Sleep(PAUSE_POLL)]
+        );
+        // Resume: still on the first frame's time.
+        assert!(matches!(
+            p.tick(60_050, 200, (24, 80)).as_slice(),
+            [Action::Write(_)]
+        ));
+        let _ = p.tick(60_600, 200, (24, 80));
+        assert_eq!(
+            p.tick(61_200, 200, (24, 80)),
+            vec![Action::Exit],
+            "active time must still end a finite loop"
+        );
     }
 
     #[test]

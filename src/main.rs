@@ -49,6 +49,10 @@ fn exit_with_error(err: anyhow::Error) -> ! {
 fn run(mut args: cli::Args) -> anyhow::Result<i32> {
     if args.stop {
         strip::stop_this_tty(true)?;
+        if args.clear_cache {
+            strip::registry::stop_all()?;
+            cache::clear()?;
+        }
         return Ok(0);
     }
 
@@ -67,23 +71,22 @@ fn run(mut args: cli::Args) -> anyhow::Result<i32> {
 
     // Animated inputs play in the live bottom strip by default; `--full` keeps
     // the blocking full-screen playback, and stills always print once.
-    if media.kind == MediaKind::Animated && !args.full {
-        if args.no_cache {
-            eprintln!("asciifetch: --no-cache needs --full");
-            return Ok(2);
-        }
-        if args.clear_cache {
-            // Frames a live painter is playing must not be deleted underneath it.
-            strip::registry::stop_all()?;
-            cache::clear()?;
-        }
+    let strip_mode = media.kind == MediaKind::Animated && !args.full;
+    if strip_mode && args.no_cache {
+        eprintln!("asciifetch: --no-cache needs --full");
+        return Ok(2);
+    }
+    if args.clear_cache {
+        // Frames a live painter is playing must not be deleted underneath it,
+        // whichever playback path this run takes.
+        strip::registry::stop_all()?;
+        cache::clear()?;
+    }
+    if strip_mode {
         strip::run(&args, &input, &media)?;
         return Ok(0);
     }
 
-    if args.clear_cache {
-        cache::clear()?;
-    }
     let mut term = Terminal::enter()?;
     let code = run_playback(&args, &media, &mut term)?;
     // Restore cursor/mode before the process exits (never exit while alive).
@@ -121,7 +124,6 @@ fn run_playback(
         &render_opts,
         args.no_cache,
         args.cache_max_size,
-        &[],
     )?;
 
     // The native backend cannot suppress fastfetch's own info column, so

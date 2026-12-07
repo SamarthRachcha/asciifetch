@@ -6,9 +6,10 @@
 //!
 //! A pty alone is not a terminal session: someone has to stay the session
 //! leader, or the foreground process group vanishes as soon as the parent
-//! exits. A tiny `sh` read-loop is that leader. It keeps the tty's foreground
-//! group alive and runs each `asciifetch` command in the same group, exactly as
-//! a non-job-control shell would.
+//! exits. A small `bash` read-loop is that leader. It keeps the tty's
+//! foreground group alive, and `set -m` gives every command its own process
+//! group and hands it the tty — the same `tcsetpgrp` dance a real interactive
+//! shell performs. That is what makes pause/resume testable.
 
 #![cfg(unix)]
 
@@ -29,6 +30,7 @@ const DONE: &[u8] = b"\x01DONE:";
 /// A pty, its long-lived session leader, and one generated video.
 struct Harness {
     _root: tempfile::TempDir,
+    cache: PathBuf,
     runtime: PathBuf,
     fixture: PathBuf,
     master: File,
@@ -88,10 +90,11 @@ impl Harness {
             std::fs::read_link(format!("/proc/self/fd/{}", slave.as_raw_fd())).expect("slave path");
         let slave_path = CString::new(slave_path.as_os_str().as_bytes()).unwrap();
 
-        // The inner `sh -c` inherits the session leader's process group, which
-        // is the tty foreground group, so `asciifetch` passes its own check.
-        let script = r#"while IFS= read -r line; do sh -c "$line" </dev/null; printf '\001DONE:%s\001' "$?"; done"#;
-        let mut cmd = Command::new("sh");
+        // `eval` keeps the command in the leader's own shell, so the child's
+        // parent is the shell; job control (`set -m`) still gives the command
+        // its own process group and the tty foreground.
+        let script = r#"set -m; while IFS= read -r line; do eval "$line" </dev/null; printf '\001DONE:%s\001' "$?"; done"#;
+        let mut cmd = Command::new("bash");
         cmd.arg("-c")
             .arg(script)
             .stdin(Stdio::piped())
@@ -127,6 +130,7 @@ impl Harness {
 
         Harness {
             _root: root,
+            cache,
             runtime,
             fixture,
             master,
@@ -139,23 +143,42 @@ impl Harness {
         &self.fixture
     }
 
+    /// `asciifetch <fixture> [extra…]`, shell-quoted.
+    fn line_for(&self, extra: &[&str]) -> String {
+        let fixture = self.fixture.to_string_lossy();
+        let mut line = format!("{} {}", quote(BIN), quote(&fixture));
+        for arg in extra {
+            line.push(' ');
+            line.push_str(&quote(arg));
+        }
+        line
+    }
+
+    /// Resize the pty for tests that need a different terminal.
+    fn set_size(&self, cols: u16, rows: u16) {
+        let ws = libc::winsize {
+            ws_row: rows,
+            ws_col: cols,
+            ws_xpixel: 0,
+            ws_ypixel: 0,
+        };
+        // SAFETY: TIOCSWINSZ only reads the struct for the duration of the call.
+        let rc = unsafe { libc::ioctl(self.master.as_raw_fd(), libc::TIOCSWINSZ, &ws) };
+        assert_eq!(rc, 0, "TIOCSWINSZ: {}", io::Error::last_os_error());
+    }
+
+    /// Keep draining painter output for `duration` without running a command.
+    fn drain(&self, duration: Duration) -> Vec<u8> {
+        let mut out = Vec::new();
+        read_for(&self.master, &mut out, duration);
+        out
+    }
+
     /// Start the strip and wait for the parent to exit (plus a moment of
     /// painter output).
     fn start(&self, extra: &[&str]) -> Run<'_> {
-        let mut line = String::new();
-        let mut push = |arg: &str| {
-            if !line.is_empty() {
-                line.push(' ');
-            }
-            line.push_str(&quote(arg));
-        };
-        push(BIN);
-        push(&self.fixture.to_string_lossy());
-        for arg in extra {
-            push(arg);
-        }
-        push("--loop");
-        push("0");
+        let mut line = self.line_for(extra);
+        line.push_str(" --loop 0");
 
         let (bytes, status) = self.run_line(&line, Duration::from_millis(1200));
         assert_eq!(
@@ -172,15 +195,7 @@ impl Harness {
 
     /// Run a command on the pty and return its exit code (success not required).
     fn exit_code(&self, extra: &[&str]) -> i32 {
-        let fixture = self.fixture.to_string_lossy();
-        let mut line = quote(BIN);
-        line.push(' ');
-        line.push_str(&quote(&fixture));
-        for arg in extra {
-            line.push(' ');
-            line.push_str(&quote(arg));
-        }
-        let (_bytes, status) = self.run_line(&line, Duration::from_millis(300));
+        let (_bytes, status) = self.run_line(&self.line_for(extra), Duration::from_millis(300));
         status.code().unwrap_or(-1)
     }
 
@@ -497,6 +512,102 @@ fn the_painter_never_reads_input() {
     let pid = h.read_pid();
     let fd0 = std::fs::read_link(format!("/proc/{pid}/fd/0")).expect("read fd 0");
     assert_eq!(fd0, Path::new("/dev/null"));
+}
+
+#[test]
+fn a_foreground_command_leaves_the_region_and_the_prompt_alone() {
+    let h = Harness::new();
+    let _run = h.start(&["--fps", "4"]);
+    // `sleep` is a real foreground job with its own process group, so the
+    // painter pauses and then resumes while bash's prompt is on screen.
+    let (bytes, status) = h.run_line("sleep 0.3", Duration::from_millis(400));
+    assert_eq!(status.code(), Some(0));
+    let shown = String::from_utf8_lossy(&bytes);
+    assert!(
+        !contains(&bytes, b"\x1b[r"),
+        "the painter released the scroll region while paused:\n{shown}"
+    );
+    assert!(
+        contains(&bytes, b"\x1b7"),
+        "the painter did not repaint after the command:\n{shown}"
+    );
+}
+
+#[test]
+fn the_painter_keeps_painting_after_a_foreground_job() {
+    let h = Harness::new();
+    let _run = h.start(&["--fps", "4"]);
+    let _ = h.run_line("sleep 0.2", Duration::from_millis(100));
+    let more = h.drain(Duration::from_millis(500));
+    assert!(
+        contains(&more, b"\x1b7"),
+        "no frames after the job:\n{}",
+        String::from_utf8_lossy(&more)
+    );
+}
+
+#[test]
+fn a_dumb_terminal_is_refused() {
+    let h = Harness::new();
+    let line = format!("TERM=dumb {}", h.line_for(&["--loop", "0"]));
+    let (bytes, status) = h.run_line(&line, Duration::from_millis(200));
+    let shown = String::from_utf8_lossy(&bytes);
+    assert_eq!(status.code(), Some(1), "expected a refusal:\n{shown}");
+    assert!(shown.contains("TERM"), "expected a TERM refusal:\n{shown}");
+}
+
+#[test]
+fn a_terminal_shorter_than_five_rows_is_refused() {
+    let h = Harness::new();
+    h.set_size(80, 4);
+    let (bytes, status) = h.run_line(&h.line_for(&["--loop", "0"]), Duration::from_millis(200));
+    let shown = String::from_utf8_lossy(&bytes);
+    assert_eq!(status.code(), Some(1), "expected a refusal:\n{shown}");
+    assert!(
+        shown.contains("--full"),
+        "the refusal should point at --full:\n{shown}"
+    );
+}
+
+#[test]
+fn a_background_invocation_is_refused() {
+    let h = Harness::new();
+    let line = format!("{} & wait $!; echo CODE:$?", h.line_for(&["--loop", "0"]));
+    let (bytes, _status) = h.run_line(&line, Duration::from_millis(500));
+    let shown = String::from_utf8_lossy(&bytes);
+    assert!(shown.contains("CODE:1"), "expected a refusal:\n{shown}");
+    assert!(
+        shown.contains("foreground"),
+        "expected a foreground refusal:\n{shown}"
+    );
+}
+
+#[test]
+fn stop_with_clear_cache_still_clears_the_cache() {
+    let h = Harness::new();
+    let _run = h.start(&["--fps", "2"]);
+    let root = h.cache.join("asciifetch");
+    assert!(
+        std::fs::read_dir(&root).unwrap().next().is_some(),
+        "the start should have rendered a cache entry"
+    );
+    let (bytes, status) = h.run_line(
+        &format!("{} --stop --clear-cache", quote(BIN)),
+        Duration::from_millis(400),
+    );
+    assert_eq!(
+        status.code(),
+        Some(0),
+        "`--stop --clear-cache` failed:\n{}",
+        String::from_utf8_lossy(&bytes)
+    );
+    assert!(!h.registry().exists());
+    let cleared = match std::fs::read_dir(&root) {
+        Ok(mut entries) => entries.next().is_none(),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => true,
+        Err(err) => panic!("reading {}: {err}", root.display()),
+    };
+    assert!(cleared, "the cache was not cleared");
 }
 
 #[test]

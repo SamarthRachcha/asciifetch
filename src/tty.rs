@@ -59,6 +59,23 @@ pub fn process_group() -> i32 {
     unsafe { libc::getpgrp() }
 }
 
+/// The process group of the process that started us — the shell, when we were
+/// launched from an interactive one.
+///
+/// That is *not* the same as `process_group()`: with job control the shell puts
+/// us in a fresh foreground group, so the group we must hand the tty back to is
+/// our parent's. `None` means the parent is gone or the lookup failed, and the
+/// painter should fall back to adopting the next foreground group it sees.
+pub fn parent_process_group() -> Option<i32> {
+    // SAFETY: `getppid` and `getpgid` only read kernel state.
+    let parent = unsafe { libc::getppid() };
+    if parent <= 0 {
+        return None;
+    }
+    let pgrp = unsafe { libc::getpgid(parent) };
+    (pgrp > 0).then_some(pgrp)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -77,5 +94,12 @@ mod tests {
     #[test]
     fn process_group_is_positive() {
         assert!(process_group() > 0);
+    }
+
+    #[test]
+    fn the_parents_process_group_is_positive_when_available() {
+        if let Some(pgrp) = parent_process_group() {
+            assert!(pgrp > 0);
+        }
     }
 }

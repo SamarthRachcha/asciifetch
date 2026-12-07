@@ -160,7 +160,9 @@ its process group changes), so the tty association — and `tcgetpgrp` — remai
 valid; keyboard signals go to the shell's foreground group, not the painter.
 
 Hidden arguments: cache entry directory, strip height, terminal rows/cols,
-parent process group, loops, registry path.
+parent process group, shell process group, loops, registry path. The parent
+reports `getpgid(getppid())` so the painter never has to guess which group is
+the shell; `0` means unknown and the painter falls back to adoption.
 
 Startup: load `manifest.json`, read and measure frame 1 (rows, visible width via
 `ansi::visible_width` for centring), paint frame 0, then loop.
@@ -168,21 +170,29 @@ Startup: load `manifest.json`, read and measure frame 1 (rows, visible width via
 Loop (no important work per tick beyond a due-check):
 
 - Read the tty size each tick; if it changed, tear down and exit 0.
-- Read the tty's foreground pgrp. The parent runs as a foreground job in its
-  own pgrp, so the painter starts with that pgrp and **adopts the shell's
-  pgrp** the first time the foreground group changes (the shell reclaims the
-  tty when the parent exits). From then on:
+- Read the tty's foreground pgrp and compare it with the reported shell group.
+  When no group was reported (the parent was started by something other than a
+  shell, or the lookup failed), fall back to adopting the first foreground
+  group different from the parent's. Then:
   - `foreground == shell_pgrp` → active.
+  - `foreground == the parent's group` → active too, so frame 0 paints before
+    the parent has exited.
   - anything else (`vim`, `less`, `ssh`, a command) → paused.
   - Without job control the two are the same and the painter never pauses.
-- On active→paused: write `ESC7 ESC[r ESC8` once so the foreground program
-  gets a full screen; stop painting. The save/restore matters because `ESC[r`
-  homes the cursor: without it, the first line of a command's output would jump
-  to the top of the screen.
-- On paused→active: repaint immediately (this re-asserts margins).
-- While active, paint when `floor(elapsed_ms * fps / 1000)` advances; drop
-  frames if behind. Sleep until the next frame deadline, capped at 33 ms while
-  active and 50 ms while paused.
+- On active→paused: stop painting and write nothing. **Do not release the
+  scroll region.** Releasing it lets the shell's output and its next prompt
+  land in the strip rows; the first resume frame would then erase the line the
+  user is typing on (and leave the cursor below the region). Keeping the region
+  confines the shell and its commands to the rows above the strip. Full-screen
+  programs that use the alternate screen (`vim`, `nano`, `less`, `watch`) still
+  get the whole screen; see the failure-mode note about programs that ignore
+  the region.
+- On paused→active: repaint immediately (this re-asserts margins and restores
+  the strip after `clear`/`Ctrl-L`).
+- While active, paint when `floor(active_ms * fps / 1000)` advances; drop
+  frames if behind. Time spent paused is not accumulated, so running `vim` does
+  not consume a finite `--loop` budget. Sleep until the next frame deadline,
+  capped at 33 ms while active and 50 ms while paused.
 - On a frame that cannot be read (cache evicted, tty gone) or a failed write,
   tear down best-effort and exit.
 - Exit after `frame_count * loops` frames when `loops > 0`; otherwise run until
@@ -272,6 +282,7 @@ are unchanged. The manifest's `rows` records the height cap (or 0).
 | `TERM=dumb` or stdout not a tty | strip mode refuses; `--full` still works |
 | Prompt line editing during a paint | a frame may briefly garble the line; ≤30 fps makes it rare; `--stop` recovers |
 | Background job writing to the tty | interleaves with the strip; same class as above |
+| Program draws full screen without the alternate screen and ignores the region (e.g. `top`) | its output can push the prompt below the region, where the next frame clears it; press `Ctrl-L` to redraw at row 1, or `--stop`. `vim`, `nano`, `less`, and `watch` use the alternate screen and are unaffected |
 | tty has `TOSTOP` set | background writes raise `SIGTTOU`; unsupported (it is off by default) |
 
 ## Testing
@@ -292,15 +303,19 @@ Unit:
 
 PTY integration (`tests/pty.rs`, `libc::openpty`, no new crates):
 
+- The harness keeps a long-lived `bash` session leader with `set -m`, so every
+  command gets its own process group and the tty foreground exactly as in an
+  interactive shell. Pause/resume therefore has real integration coverage.
 - `asciifetch clip.gif` in a pty: parent exits 0 quickly, setup bytes contain
   `ESC[1;{N-k}r`, the strip is painted, the prompt row is not painted.
 - Simulated `Ctrl-L` bytes: prompt row 1 untouched, strip repainted.
 - `--stop` on the same pty: `ESC[r`, strip rows blanked, registry gone.
 - Second run on the same pty stops the first painter.
-- Foreground-group adoption, pause, and resume are unit-tested in the painter
-  state machine (a PTY cannot change another session's foreground group).
-  PTY tests cover the bytes and lifecycle a real tty adds.
-- `--no-cache` in strip mode exits 2 with a usage message.
+- A foreground command (its own pgrp) pauses the painter without releasing the
+  region, and the painter repaints when the shell returns.
+- `--no-cache` in strip mode exits 2 with a usage message; `TERM=dumb`, a
+  terminal shorter than five rows, and a background (`&`) invocation are
+  refused; `--stop --clear-cache` still clears.
 - Killed painter + `--stop` repairs the region.
 
 Existing suites (all 75 unit + 6 integration tests) must stay green, and
