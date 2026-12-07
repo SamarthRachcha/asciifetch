@@ -12,7 +12,6 @@ use crate::render::{self, RenderOptions};
 
 /// A render that is ready to play.
 pub struct Prepared {
-    #[allow(dead_code)] // read by the strip parent from Task 9; drop this attribute then.
     pub key: String,
     pub dir: PathBuf,
     pub manifest: Manifest,

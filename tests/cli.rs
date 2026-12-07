@@ -28,6 +28,9 @@ fn help_lists_every_documented_flag() {
         "--cache-max-size",
         "--no-fetch",
         "-v, --version",
+        "--full",
+        "--stop",
+        "--strip-rows",
     ] {
         assert!(s.contains(flag), "help did not mention `{flag}`:\n{s}");
     }
@@ -35,6 +38,15 @@ fn help_lists_every_documented_flag() {
         !s.contains("--info-interval-ms"),
         "the derived field name leaked into the flag surface:\n{s}"
     );
+}
+
+#[test]
+fn no_cache_without_full_is_a_usage_error_for_animations() {
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_asciifetch"))
+        .args(["example.mp4", "--no-cache"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2));
 }
 
 #[test]

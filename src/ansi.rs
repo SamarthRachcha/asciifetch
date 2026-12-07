@@ -64,7 +64,6 @@ fn skip_escape(chars: &mut std::str::Chars<'_>) {
 ///
 /// A wide glyph that would straddle the edge is dropped rather than split. When
 /// anything was cut, `ESC[0m` is appended so no colour leaks past the strip.
-#[allow(dead_code)] // used by the strip painter from Task 8; drop this attribute then.
 pub fn clip_visible(s: &str, width: usize) -> String {
     let mut out = String::with_capacity(s.len());
     let mut used = 0usize;

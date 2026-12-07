@@ -16,8 +16,16 @@ use crate::backend::BackendChoice;
 )]
 pub struct Args {
     /// Media file to render (image, GIF, or video)
-    #[arg(value_name = "INPUT")]
-    pub input: PathBuf,
+    #[arg(value_name = "INPUT", required_unless_present = "stop")]
+    pub input: Option<PathBuf>,
+
+    /// Play animated inputs full-screen (blocking) instead of in the live strip
+    #[arg(long)]
+    pub full: bool,
+
+    /// Stop the live strip painter on this terminal
+    #[arg(long)]
+    pub stop: bool,
 
     /// Art width in character cells (default: auto from the terminal)
     #[arg(short = 'W', long, value_parser = clap::value_parser!(u16).range(1..))]
@@ -28,7 +36,7 @@ pub struct Args {
     pub height: Option<u16>,
 
     /// Height of the live strip in rows (default: half the screen)
-    #[arg(long = "strip-rows", value_name = "ROWS", value_parser = clap::value_parser!(u16).range(3..))]
+    #[arg(long = "strip-rows", value_name = "ROWS", value_parser = clap::value_parser!(u16).range(3..), conflicts_with = "full")]
     pub strip_rows: Option<u16>,
 
     /// Playback fps (default: source fps, capped at 30)
@@ -220,6 +228,7 @@ mod tests {
             "--cache-max-size",
             "512M",
             "--no-fetch",
+            "--full",
         ])
         .unwrap();
         assert_eq!(args.width, Some(40));
@@ -247,6 +256,21 @@ mod tests {
         let args = Args::try_parse_from(["asciifetch", "in.mp4", "--loop", "2"]).unwrap();
         assert_eq!(args.loops, 2);
         assert!(Args::try_parse_from(["asciifetch", "in.mp4", "--loops", "2"]).is_err());
+    }
+
+    #[test]
+    fn stop_needs_no_input_and_full_and_strip_rows_conflict() {
+        assert!(Args::try_parse_from(["asciifetch", "--stop"]).unwrap().stop);
+        assert!(Args::try_parse_from(["asciifetch"]).is_err());
+        assert!(
+            Args::try_parse_from(["asciifetch", "in.mp4", "--full", "--strip-rows", "10"]).is_err()
+        );
+        assert_eq!(
+            Args::try_parse_from(["asciifetch", "in.mp4", "--strip-rows", "10"])
+                .unwrap()
+                .strip_rows,
+            Some(10)
+        );
     }
 
     #[test]

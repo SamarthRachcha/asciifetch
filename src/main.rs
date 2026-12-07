@@ -6,7 +6,6 @@ mod frames;
 mod manifest;
 mod probe;
 mod render;
-#[allow(dead_code)] // wired into main from Task 9; drop this attribute then.
 mod strip;
 mod term;
 mod tty;
@@ -19,36 +18,72 @@ use probe::MediaKind;
 use term::Terminal;
 
 fn main() {
-    let args = cli::Args::parse();
-    match run(args) {
+    let argv: Vec<std::ffi::OsString> = std::env::args_os().collect();
+    let result = if argv
+        .get(1)
+        .is_some_and(|arg| arg.as_os_str() == "__painter")
+    {
+        strip::painter_entry(argv[2..].to_vec())
+    } else {
+        run(cli::Args::parse())
+    };
+    match result {
         Ok(code) => std::process::exit(code),
-        Err(err) => {
-            // One line only: children such as ffmpeg put whole logs in their
-            // stderr, so collapse every whitespace run before printing.
-            let message = format!("{err:#}")
-                .split_whitespace()
-                .collect::<Vec<_>>()
-                .join(" ");
-            eprintln!("asciifetch: {message}");
-            std::process::exit(1);
-        }
+        Err(err) => exit_with_error(err),
     }
+}
+
+fn exit_with_error(err: anyhow::Error) -> ! {
+    // One line only: children such as ffmpeg put whole logs in their
+    // stderr, so collapse every whitespace run before printing.
+    let message = format!("{err:#}")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    eprintln!("asciifetch: {message}");
+    std::process::exit(1);
 }
 
 /// Validate, probe, and play. The terminal guard lives here so it is dropped
 /// before `main` converts the result into an exit code.
 fn run(mut args: cli::Args) -> anyhow::Result<i32> {
-    if !args.input.is_file() {
-        bail!("input file not found: {}", args.input.display());
+    if args.stop {
+        strip::stop_this_tty(true)?;
+        return Ok(0);
+    }
+
+    let requested = args.input.as_ref().context("missing INPUT")?;
+    if !requested.is_file() {
+        bail!("input file not found: {}", requested.display());
     }
     // One identity per file: the cache key hashes an absolute path, so running
     // from different working directories hits the same entry.
-    args.input = std::path::absolute(&args.input)
-        .with_context(|| format!("failed to resolve {}", args.input.display()))?;
+    let input = std::path::absolute(requested)
+        .with_context(|| format!("failed to resolve {}", requested.display()))?;
+    args.input = Some(input.clone());
     // Probe before touching the terminal so a corrupt input fails cleanly and
     // does not depend on stdout being a tty.
-    let media = probe::probe(&args.input)?;
+    let media = probe::probe(&input)?;
 
+    // Animated inputs play in the live bottom strip by default; `--full` keeps
+    // the blocking full-screen playback, and stills always print once.
+    if media.kind == MediaKind::Animated && !args.full {
+        if args.no_cache {
+            eprintln!("asciifetch: --no-cache needs --full");
+            return Ok(2);
+        }
+        if args.clear_cache {
+            // Frames a live painter is playing must not be deleted underneath it.
+            strip::registry::stop_all()?;
+            cache::clear()?;
+        }
+        strip::run(&args, &input, &media)?;
+        return Ok(0);
+    }
+
+    if args.clear_cache {
+        cache::clear()?;
+    }
     let mut term = Terminal::enter()?;
     let code = run_playback(&args, &media, &mut term)?;
     // Restore cursor/mode before the process exits (never exit while alive).
@@ -79,11 +114,9 @@ fn run_playback(
 
     let render_opts = frames::render_options(args, cols, args.height, None, fps);
 
-    if args.clear_cache {
-        cache::clear()?;
-    }
+    let input = args.input.as_deref().context("missing INPUT")?;
     let prepared = frames::prepare(
-        &args.input,
+        input,
         media,
         &render_opts,
         args.no_cache,

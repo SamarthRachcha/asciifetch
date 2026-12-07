@@ -9,10 +9,10 @@ $ asciifetch example.mp4
 
 `asciifetch` probes the input with `ffprobe`, renders frames with
 [`ascii-image-converter`](https://github.com/TheZoraiz/ascii-image-converter),
-caches the ANSI frames, then draws them beside the output of
-[fastfetch](https://github.com/fastfetch-cli/fastfetch). A small Rust supervisor
-owns the keyboard, signals, and terminal restoration; each frame is only a file
-of ANSI art.
+caches the ANSI frames, then plays them. Animated inputs play in a live strip at
+the bottom of the current terminal while you keep working; stills and `--full`
+playback draw the art beside the output of
+[fastfetch](https://github.com/fastfetch-cli/fastfetch).
 
 ## Requirements
 
@@ -42,11 +42,15 @@ The Arch package installs `asciifetch` and a patched fastfetch named
 
 ```
 asciifetch <INPUT> [options]
+asciifetch --stop
 
   -W, --width N           art width in character cells (default: auto)
   -H, --height N          art height in character cells
       --fps N             playback fps, 0.001-240 (default: source fps, capped at 30)
       --loop N            loops; 0 = infinite (default 0; images print once)
+      --strip-rows N      live strip height in rows (default: half the screen)
+      --full              play full-screen (blocking) instead of in the strip
+      --stop              stop this terminal's strip and restore the screen
   -C, --color             truecolor output (the default)
   -g, --grayscale
   -m, --map STR           custom character ramp
@@ -55,7 +59,7 @@ asciifetch <INPUT> [options]
       --fastfetch-args S  extra fastfetch arguments, appended last
       --backend <auto|native|compat>
       --no-key-exit       ignore keypresses (Ctrl-C still works)
-      --no-cache
+      --no-cache          render to a temporary directory (needs --full)
       --clear-cache
       --cache-max-size SIZE   LRU cap, e.g. 2G (default 2G)
       --no-fetch          animation only (forces the compat backend)
@@ -63,20 +67,41 @@ asciifetch <INPUT> [options]
   -v, --version
 ```
 
-Any key stops playback. Video and GIF loop forever by default (`--loop 0`);
-`--loop 1` plays once and exits 0. Stills print one frame and exit 0.
+Animated inputs play in a **live strip** at the bottom of the terminal by
+default: the command returns your shell prompt immediately and repaints the
+strip in the background. `--full` keeps the old blocking full-screen playback,
+where any key stops it; video and GIF loop forever there unless `--loop N`
+says otherwise. Stills always print one frame and exit 0.
 
 ```bash
-asciifetch example.mp4 --width 40
-asciifetch loop.gif --fps 15 --loop 2
-asciifetch photo.png -b            # braille
-asciifetch clip.mp4 --backend compat
+asciifetch example.mp4                 # live strip, prompt back at once
+asciifetch example.mp4 --strip-rows 16 # a taller strip
+asciifetch example.mp4 --full --width 40  # blocking, fastfetch beside the art
+asciifetch loop.gif --full --fps 15 --loop 2
+asciifetch photo.png -b                # braille
+asciifetch --stop                      # stop the strip on this terminal
 ```
 
-**Rendering width.** Without `--width`, the art is sized from the terminal:
-`clamp(round_to_5(cols - 40), 20, 100)` cells, leaving room for the info
-column. The width is part of the cache key; resizing the terminal mid-playback
-is ignored until the next run.
+**The live strip.** The bottom `N` rows of the terminal are reserved with a
+scroll region; everything above stays a normal shell. The art is centred and
+`--strip-rows` sets the height (default `max(4, rows/2)`, clamped to
+`3..=rows-2`). In strip mode an explicit `-W`/`-H` crops the art rather than
+stretching it. Resizing the terminal ends the animation. `--backend`,
+`--info-interval`, `--fastfetch-args`, `--no-fetch`, and `--no-key-exit` have no
+effect in strip mode, and `--no-cache` is refused unless you add `--full`.
+
+The strip is screen furniture, not a separate window: `clear` and `Ctrl-L` keep
+the shell usable but move new output to the top of the region, and closing the
+tab or resizing ends it. If a painter is killed with `kill -9`, run
+`asciifetch --stop` (or `reset`) to clear the leftover scroll region. A terminal
+with `TOSTOP` set is unsupported.
+
+**Rendering width.** In full-screen mode, without `--width`, the art is sized
+from the terminal: `clamp(round_to_5(cols - 40), 20, 100)` cells, leaving room
+for the info column. In strip mode it uses the terminal width minus a 2-cell
+gutter each side, capped at 160 cells, fit to the strip height while preserving
+the source aspect. The width is part of the cache key; resizing the terminal
+mid-playback ends the strip (or is ignored until the next run with `--full`).
 
 ## Backends
 
@@ -110,21 +135,27 @@ cap is 2 GiB. Only the `.ansi` frames and `manifest.json` are kept.
 ```bash
 asciifetch --clear-cache example.mp4   # drop everything, then play
 asciifetch --cache-max-size 512M example.mp4
-asciifetch --no-cache example.mp4      # render to a temporary directory
+asciifetch --no-cache --full example.mp4   # render to a temporary directory
 ```
+
+`--clear-cache` first stops any live painter on the terminal, so frames are
+never deleted out from under a running strip.
 
 ## Exit codes
 
 | Code | Meaning |
 |------|---------|
-| 0    | finished, or the user pressed a key / Ctrl-C |
+| 0    | finished, the strip started, or the user pressed a key / Ctrl-C |
 | 1    | error (missing input, probe/render failure, fastfetch failure) |
+| 2    | usage error in strip mode (currently `--no-cache` without `--full`) |
 | 130  | terminated by a real `SIGINT` or `SIGTERM` |
 
 A terminal `Ctrl-C` is a normal keypress in raw mode and exits 0; a signal sent
 to the process exits 130. The terminal (cursor, raw mode) is restored on every
-catchable exit path, including panics. `SIGKILL` (`kill -9`) cannot be caught:
-if the terminal is left in raw mode, run `reset`.
+catchable exit path, including panics. In strip mode the command exits 0 once
+the painter is running; the painter is a separate process, so its later exit
+does not change your shell's status. `SIGKILL` (`kill -9`) of a painter cannot
+be caught: run `asciifetch --stop` or `reset` to repair the region.
 
 ## License
 

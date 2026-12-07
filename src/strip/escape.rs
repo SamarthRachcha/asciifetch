@@ -66,7 +66,8 @@ pub fn teardown(rows: u16, strip: u16) -> Vec<u8> {
     for i in 0..strip {
         let _ = write!(out, "\x1b[{};1H\x1b[2K", top + 1 + i);
     }
-    out.push_str("\x1b[r\x1b8");
+    out.push_str(std::str::from_utf8(reset_margins()).unwrap_or_default());
+    out.push_str("\x1b8");
     out.into_bytes()
 }
 
