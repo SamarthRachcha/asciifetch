@@ -1,6 +1,6 @@
 # Maintainer: Samarth Rachcha <samarth@example.com>
 pkgname=asciifetch
-pkgver=0.1.0
+pkgver=0.2.0
 pkgrel=1
 pkgdesc="Play ASCII art from an image, GIF, or video beside system information"
 arch=('x86_64' 'aarch64')

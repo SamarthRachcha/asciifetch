@@ -157,6 +157,15 @@ the painter is running; the painter is a separate process, so its later exit
 does not change your shell's status. `SIGKILL` (`kill -9`) of a painter cannot
 be caught: run `asciifetch --stop` or `reset` to repair the region.
 
+## Design
+
+The live strip is specified and planned in the repository:
+
+- [Design](docs/superpowers/specs/2026-12-06-asciifetch-strip-design.md) — the
+  bottom strip, scroll region, painter/registry, and accepted limitations.
+- [Plan](docs/superpowers/plans/2026-12-06-asciifetch-live-strip.md) — the
+  implementation steps and the tests that pin them.
+
 ## License
 
 Not chosen yet.
