@@ -17,7 +17,7 @@ use std::ffi::OsString;
 use std::io::{self, Write as _};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, bail};
 
@@ -101,7 +101,7 @@ pub fn run(args: &cli::Args, input: &Path, media: &MediaInfo) -> anyhow::Result<
     let prepared = frames::prepare(input, media, &opts, args.no_cache, args.cache_max_size)?;
 
     // A previous strip on this tty must be gone before the new region is set.
-    stop_this_tty(false)?;
+    stop_this_tty_and_wait()?;
 
     // The info column lives beside the painter registry entry; the painter
     // reads it once and composes it with every frame.
@@ -146,6 +146,8 @@ pub fn run(args: &cli::Args, input: &Path, media: &MediaInfo) -> anyhow::Result<
         rows,
         strip,
         started_unix: now_unix(),
+        mode: registry::Mode::Bottom,
+        top: 0,
     };
     if let Err(err) = registry::write(&entry, &registry_path) {
         // A painter the registry cannot name is a painter `--stop` cannot stop.
@@ -185,6 +187,30 @@ pub fn stop_this_tty(repair: bool) -> anyhow::Result<()> {
         out.flush()?;
     }
     registry::stop(&path, &tty_path)?;
+    Ok(())
+}
+
+/// Stop this terminal's painter and wait for the process to exit.
+///
+/// The registry entry disappearing is not enough: the painter removes it
+/// before its final teardown runs, so a new parent that painted over it could
+/// still have its region reset from under it.
+pub fn stop_this_tty_and_wait() -> anyhow::Result<()> {
+    let tty_path = tty::name(1)?;
+    let path = registry::path(&tty_path);
+    let waiting = registry::read(&path)?
+        .filter(|entry| registry::is_live_painter(entry, &path))
+        .map(|entry| entry.pid);
+    registry::stop(&path, &tty_path)?;
+    if let Some(pid) = waiting {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while registry::alive(pid) {
+            if Instant::now() >= deadline {
+                bail!("a previous painter did not exit");
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
     Ok(())
 }
 

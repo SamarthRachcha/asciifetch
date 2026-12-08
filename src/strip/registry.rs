@@ -17,6 +17,17 @@ use serde::{Deserialize, Serialize};
 
 use super::escape;
 
+/// How a painter owns the screen.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum Mode {
+    /// The classic bottom strip: region above, block at the very bottom.
+    #[default]
+    Bottom,
+    /// A block pinned above the shell's scroll region.
+    Pin,
+}
+
 /// One live painter.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 pub struct Entry {
@@ -25,8 +36,15 @@ pub struct Entry {
     pub entry: PathBuf,
     pub tty: String,
     pub rows: u16,
+    /// The block height in both modes.
     pub strip: u16,
     pub started_unix: u64,
+    /// Entries written before pinned mode existed read as a bottom strip.
+    #[serde(default)]
+    pub mode: Mode,
+    /// First row of a pinned block; zero for a bottom strip.
+    #[serde(default)]
+    pub top: u16,
 }
 
 /// `$XDG_RUNTIME_DIR/asciifetch`, falling back to `/tmp/asciifetch-<uid>`.
@@ -276,8 +294,17 @@ fn write_teardown(tty: &Path, entry: &Entry) {
         }
         Err(_) => (entry.rows, entry.strip),
     };
-    let bytes = escape::teardown(rows, strip);
+    let bytes = teardown_bytes(entry, rows, strip);
     let _ = file.write_all(&bytes).and_then(|()| file.flush());
+}
+
+/// The bytes that tear down the region `entry` describes.
+pub fn teardown_bytes(entry: &Entry, rows: u16, strip: u16) -> Vec<u8> {
+    match entry.mode {
+        // A pinned block is ordinary output now: only the margins are restored.
+        Mode::Pin => escape::pin_teardown().to_vec(),
+        Mode::Bottom => escape::teardown(rows, strip),
+    }
 }
 
 #[cfg(test)]
@@ -294,7 +321,49 @@ mod tests {
             rows: 24,
             strip: 12,
             started_unix: 0,
+            mode: Mode::Bottom,
+            top: 0,
         }
+    }
+
+    #[test]
+    fn a_legacy_entry_without_a_mode_is_a_bottom_strip() {
+        let json = br#"{"pid":1,"key":"k","entry":"/e","tty":"/dev/pts/3","rows":24,
+                       "strip":12,"started_unix":0}"#;
+        let entry: Entry = serde_json::from_slice(json).unwrap();
+        assert_eq!(entry.mode, Mode::Bottom);
+        assert_eq!(entry.top, 0);
+    }
+
+    #[test]
+    fn a_pinned_entry_round_trips() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("t.json");
+        let entry = Entry {
+            mode: Mode::Pin,
+            top: 7,
+            ..fixture(4242)
+        };
+        write(&entry, &path).unwrap();
+        assert_eq!(read(&path).unwrap(), Some(entry));
+    }
+
+    #[test]
+    fn teardown_branches_on_the_mode() {
+        let bottom = Entry {
+            mode: Mode::Bottom,
+            ..fixture(1)
+        };
+        assert_eq!(teardown_bytes(&bottom, 24, 12), escape::teardown(24, 12));
+        let pin = Entry {
+            mode: Mode::Pin,
+            top: 7,
+            ..fixture(1)
+        };
+        assert_eq!(
+            teardown_bytes(&pin, 24, 12),
+            escape::pin_teardown().to_vec()
+        );
     }
 
     #[test]

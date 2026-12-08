@@ -381,8 +381,10 @@ pub fn run(args: Args) -> anyhow::Result<i32> {
     let mut out = stdout.lock();
     let _ = out.write_all(&tail).and_then(|()| out.flush());
     drop(out);
-    let _ = registry::remove_if_ours(&args.registry, std::process::id());
+    // The info file goes first so a parent that waits for the registry entry to
+    // vanish never races a dying painter's cleanup.
     super::remove_info(&args.info);
+    let _ = registry::remove_if_ours(&args.registry, std::process::id());
     Ok(0)
 }
 
