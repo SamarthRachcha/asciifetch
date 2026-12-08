@@ -2,6 +2,7 @@ mod ansi;
 mod backend;
 mod cache;
 mod cli;
+mod dsr;
 mod frames;
 mod manifest;
 mod probe;
