@@ -136,6 +136,66 @@ pub fn frame_index(elapsed_ms: u64, fps: f32) -> u64 {
     ((elapsed_ms as f64 * f64::from(fps.max(0.0))) / 1000.0).floor() as u64
 }
 
+/// Rows kept for the shell below a pinned fetch.
+#[allow(dead_code)] // wired up by the pinned parent
+pub const MIN_SHELL: u16 = 6;
+/// The shortest block worth pinning.
+#[allow(dead_code)] // wired up by the pinned parent
+pub const MIN_BLOCK: u16 = 3;
+
+/// The tallest block a pinned fetch may use.
+///
+/// A screen with no room for the block plus the shell is refused; `--full` is
+/// the way to show a taller fetch.
+#[allow(dead_code)] // wired up by the pinned parent
+pub fn pin_block_rows(rows: u16) -> anyhow::Result<u16> {
+    if rows < MIN_SHELL + MIN_BLOCK {
+        bail!("the terminal is too short for a pinned fetch (needs at least 9 rows; use --full)");
+    }
+    Ok(rows - MIN_SHELL)
+}
+
+/// Where a pinned block lands, and how far the screen scrolls to make room.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)] // wired up by the pinned parent
+pub struct PinLayout {
+    /// First row of the block.
+    pub top: u16,
+    /// Rows the block occupies.
+    pub height: u16,
+    /// Screen rows to scroll up before painting; zero when it already fits.
+    pub scroll: u16,
+}
+
+impl PinLayout {
+    /// First row of the shell's scroll region, directly below the block.
+    #[allow(dead_code)] // wired up by the pinned parent
+    pub fn shell_top(&self) -> u16 {
+        self.top + self.height
+    }
+}
+
+/// Place a block of `height` rows at `cursor_row`, scrolling only as far as
+/// needed to leave `MIN_SHELL` rows below it.
+///
+/// `height` is clamped to what the screen can hold, and a cursor report from
+/// outside the screen is clamped into it. `scroll` is how far the content must
+/// move up for the block to sit at `top`.
+#[allow(dead_code)] // wired up by the pinned parent
+pub fn pin_layout(rows: u16, cursor_row: u16, height: u16) -> PinLayout {
+    let usable = rows.saturating_sub(MIN_SHELL).max(1);
+    let height = height.clamp(1, usable);
+    let cursor = cursor_row.clamp(1, rows.max(1));
+    let end = cursor + height - 1;
+    let deficit = end.saturating_sub(usable);
+    let top = cursor.saturating_sub(deficit).max(1);
+    PinLayout {
+        top,
+        height,
+        scroll: cursor - top,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -208,5 +268,54 @@ mod tests {
         assert_eq!(frame_index(34, 30.0), 1);
         assert_eq!(frame_index(1000, 30.0), 30);
         assert_eq!(frame_index(500, 2.0), 1);
+    }
+
+    #[test]
+    fn the_block_leaves_six_shell_rows_and_refuses_short_screens() {
+        assert_eq!(pin_block_rows(24).unwrap(), 18);
+        assert_eq!(pin_block_rows(9).unwrap(), 3);
+        assert!(pin_block_rows(8).is_err());
+        assert!(pin_block_rows(7).is_err());
+    }
+
+    #[test]
+    fn a_block_that_fits_keeps_its_row_and_scrolls_nothing() {
+        let l = pin_layout(24, 3, 12);
+        assert_eq!(
+            l,
+            PinLayout {
+                top: 3,
+                height: 12,
+                scroll: 0
+            }
+        );
+        assert_eq!(l.shell_top(), 15);
+    }
+
+    #[test]
+    fn a_low_block_scrolls_up_to_leave_six_shell_rows() {
+        let l = pin_layout(24, 20, 12);
+        assert_eq!(
+            l,
+            PinLayout {
+                top: 7,
+                height: 12,
+                scroll: 13
+            }
+        );
+        assert_eq!(l.shell_top(), 19);
+    }
+
+    #[test]
+    fn a_tall_block_is_capped_and_scrolled_into_place() {
+        assert_eq!(
+            pin_layout(24, 5, 30),
+            PinLayout {
+                top: 1,
+                height: 18,
+                scroll: 4
+            }
+        );
+        assert_eq!(pin_layout(24, 24, 18).shell_top(), 19);
     }
 }
