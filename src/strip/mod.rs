@@ -13,6 +13,8 @@ pub mod registry;
 
 pub mod painter;
 
+pub mod pin;
+
 use std::ffi::OsString;
 use std::io::{self, Write as _};
 use std::path::Path;

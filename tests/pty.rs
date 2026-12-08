@@ -27,6 +27,9 @@ use std::time::{Duration, Instant};
 
 const BIN: &str = env!("CARGO_BIN_EXE_asciifetch");
 const DONE: &[u8] = b"\x01DONE:";
+/// The row the canned DSR reply reports. The pty does not model a cursor, but
+/// the parent only needs a plausible row to compute the pinned layout.
+const DSR_ROW: u16 = 3;
 
 /// A pty, its long-lived session leader, and one generated video.
 struct Harness {
@@ -38,10 +41,21 @@ struct Harness {
     master: File,
     shell: Child,
     stdin: Mutex<std::process::ChildStdin>,
+    /// Answer the parent's cursor query, or stay silent to exercise the
+    /// play-once fallback.
+    answer_dsr: bool,
 }
 
 impl Harness {
     fn new() -> Harness {
+        Self::with_dsr(true)
+    }
+
+    fn new_without_dsr() -> Harness {
+        Self::with_dsr(false)
+    }
+
+    fn with_dsr(answer_dsr: bool) -> Harness {
         let root = tempfile::tempdir().expect("temp dir");
         let cache = root.path().join("cache");
         let runtime = root.path().join("runtime");
@@ -151,6 +165,7 @@ impl Harness {
             master,
             shell,
             stdin: Mutex::new(stdin),
+            answer_dsr,
         }
     }
 
@@ -185,7 +200,7 @@ impl Harness {
     /// Keep draining painter output for `duration` without running a command.
     fn drain(&self, duration: Duration) -> Vec<u8> {
         let mut out = Vec::new();
-        read_for(&self.master, &mut out, duration);
+        read_for(&self.master, &mut out, duration, self.answer_dsr);
         out
     }
 
@@ -200,6 +215,22 @@ impl Harness {
             status.code(),
             Some(0),
             "the strip parent failed:\n{}",
+            String::from_utf8_lossy(&bytes)
+        );
+        Run {
+            harness: self,
+            bytes,
+        }
+    }
+
+    /// Start the pinned default and wait for the parent to exit.
+    fn start_pin(&self, extra: &[&str]) -> Run<'_> {
+        let line = self.line_for(extra);
+        let (bytes, status) = self.run_line(&line, Duration::from_millis(1200));
+        assert_eq!(
+            status.code(),
+            Some(0),
+            "the pinned parent failed:\n{}",
             String::from_utf8_lossy(&bytes)
         );
         Run {
@@ -251,9 +282,9 @@ impl Harness {
         let mut out = Vec::new();
         let deadline = Instant::now() + Duration::from_secs(120);
         loop {
-            read_step(&self.master, &mut out, 50);
+            read_step(&self.master, &mut out, 50, self.answer_dsr);
             if let Some(code) = find_done(&out) {
-                read_for(&self.master, &mut out, after);
+                read_for(&self.master, &mut out, after, self.answer_dsr);
                 return (out, exit_status(code));
             }
             assert!(
@@ -375,22 +406,31 @@ fn set_nonblocking(fd: RawFd) {
     }
 }
 
-fn read_available(fd: RawFd, out: &mut Vec<u8>) {
+fn read_available(fd: RawFd, out: &mut Vec<u8>, answer_dsr: bool) {
     let mut buf = [0u8; 8192];
     loop {
         // SAFETY: `buf` is a live, writable array and `fd` is the pty master.
         let n = unsafe { libc::read(fd, buf.as_mut_ptr().cast(), buf.len()) };
-        if n > 0 {
-            out.extend_from_slice(&buf[..n as usize]);
-        } else {
+        if n <= 0 {
             // `EAGAIN` means the buffer is empty; `EIO` means no slave is open.
             break;
+        }
+        let chunk = &buf[..n as usize];
+        out.extend_from_slice(chunk);
+        // A real terminal answers the cursor query on its input side; do the
+        // same so the default path reaches the pin instead of the fallback.
+        if answer_dsr && contains(chunk, b"\x1b[6n") {
+            let reply = format!("\x1b[{DSR_ROW};1R");
+            // SAFETY: the reply buffer is valid and `fd` is our pty master.
+            unsafe {
+                libc::write(fd, reply.as_ptr().cast(), reply.len());
+            }
         }
     }
 }
 
 /// One poll/read cycle of at most `timeout` ms.
-fn read_step(master: &File, out: &mut Vec<u8>, timeout: i32) {
+fn read_step(master: &File, out: &mut Vec<u8>, timeout: i32, answer_dsr: bool) {
     let mut pfd = libc::pollfd {
         fd: master.as_raw_fd(),
         events: libc::POLLIN,
@@ -398,16 +438,16 @@ fn read_step(master: &File, out: &mut Vec<u8>, timeout: i32) {
     };
     // SAFETY: one valid `pollfd`.
     if unsafe { libc::poll(&mut pfd, 1, timeout) } > 0 {
-        read_available(master.as_raw_fd(), out);
+        read_available(master.as_raw_fd(), out, answer_dsr);
     }
 }
 
-fn read_for(master: &File, out: &mut Vec<u8>, duration: Duration) {
+fn read_for(master: &File, out: &mut Vec<u8>, duration: Duration, answer_dsr: bool) {
     let deadline = Instant::now() + duration;
     while Instant::now() < deadline {
-        read_step(master, out, 50);
+        read_step(master, out, 50, answer_dsr);
     }
-    read_available(master.as_raw_fd(), out);
+    read_available(master.as_raw_fd(), out, answer_dsr);
 }
 
 /// Find `\x01DONE:<code>\x01` and return the code.
@@ -515,6 +555,36 @@ fn cursor_ups(bytes: &[u8]) -> Vec<u16> {
     rows
 }
 
+/// Every `ESC[<top>;<bottom>r` scroll region, in order.
+fn regions(bytes: &[u8]) -> Vec<(u16, u16)> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i + 1 < bytes.len() {
+        if bytes[i] != 0x1b || bytes[i + 1] != b'[' {
+            i += 1;
+            continue;
+        }
+        let start = i + 2;
+        let mut j = start;
+        while j < bytes.len() && (bytes[j].is_ascii_digit() || bytes[j] == b';') {
+            j += 1;
+        }
+        if j < bytes.len() && bytes[j] == b'r' {
+            let parts: Vec<&[u8]> = bytes[start..j].split(|b| *b == b';').collect();
+            if let [top, bottom] = parts[..]
+                && let (Ok(top), Ok(bottom)) = (
+                    std::str::from_utf8(top).unwrap_or("").parse(),
+                    std::str::from_utf8(bottom).unwrap_or("").parse(),
+                )
+            {
+                out.push((top, bottom));
+            }
+        }
+        i = j + 1;
+    }
+    out
+}
+
 fn pid_alive(pid: u32) -> bool {
     // SAFETY: signal 0 performs only an existence/permission check.
     let rc = unsafe { libc::kill(pid as i32, 0) };
@@ -529,56 +599,99 @@ fn wait_until_dead(pid: u32) {
 }
 
 #[test]
-fn the_default_plays_once_and_returns_to_the_shell() {
+fn the_default_pins_the_fetch_above_the_prompt() {
     let h = Harness::new();
-    let (bytes, status) = h.run_line(&h.line_for(&["--fps", "20"]), Duration::from_millis(300));
-    let shown = String::from_utf8_lossy(&bytes);
-    assert_eq!(status.code(), Some(0), "the play failed:\n{shown}");
-    // No live strip: no scroll region, no painter, and no screen clear.
+    let (bytes, status) = h.run_line(&h.line_for(&["--fps", "2"]), Duration::from_millis(400));
+    assert_eq!(
+        status.code(),
+        Some(0),
+        "the pinned parent failed:\n{}",
+        String::from_utf8_lossy(&bytes)
+    );
+    // A region below the block, never the bottom strip's ESC[1;12r.
     assert!(
         !contains(&bytes, b"\x1b[1;12r"),
-        "the default reserved a strip:\n{shown}"
+        "the default reserved a bottom strip:\n{}",
+        String::from_utf8_lossy(&bytes)
     );
+    let regions = regions(&bytes);
+    // The pinned region ends at the last row; the bottom strip's ends above it.
     assert!(
-        !contains(&bytes, b"\x1b[H"),
-        "the default homed the cursor:\n{shown}"
+        regions.iter().any(|(_, bottom)| *bottom == 24),
+        "no pinned region in {regions:?}:\n{}",
+        String::from_utf8_lossy(&bytes)
     );
-    // The animation repainted in place, above the prompt.
-    assert!(
-        !cursor_ups(&bytes).is_empty(),
-        "the play never repainted in place:\n{shown}"
-    );
-    assert!(
-        shown.contains("FAKE_OS: TestOS 0"),
-        "info missing:\n{shown}"
-    );
-}
+    assert!(String::from_utf8_lossy(&bytes).contains("FAKE_OS: TestOS 0"));
 
-#[test]
-fn the_default_leaves_the_fetch_above_the_next_prompt() {
-    let h = Harness::new();
-    let (bytes, status) = h.run_line(&h.line_for(&["--fps", "20"]), Duration::from_millis(200));
-    assert_eq!(status.code(), Some(0));
-    let (after, status) = h.run_line("echo AFTER_PROMPT", Duration::from_millis(200));
-    assert_eq!(status.code(), Some(0));
-
+    let (after, _) = h.run_line("echo AFTER_PROMPT", Duration::from_millis(200));
     let mut all = bytes;
     all.extend_from_slice(&after);
     let text = String::from_utf8_lossy(&all);
-    let fetch = text.find("FAKE_OS").expect("the fetch was never shown");
-    let prompt = text
-        .find("AFTER_PROMPT")
-        .expect("the next command never ran");
     assert!(
-        fetch < prompt,
-        "the fetch must stay above the next prompt:\n{text}"
+        text.find("FAKE_OS").unwrap() < text.find("AFTER_PROMPT").unwrap(),
+        "the fetch must stay above the prompt:\n{text}"
     );
 }
 
 #[test]
-fn the_strip_is_opt_in() {
+fn the_default_keeps_its_painter_alive() {
     let h = Harness::new();
-    let (plain, status) = h.run_line(&h.line_for(&["--fps", "20"]), Duration::from_millis(200));
+    let _run = h.start_pin(&["--fps", "4"]);
+    assert!(pid_alive(h.read_pid()));
+    let more = h.drain(Duration::from_millis(600));
+    assert!(
+        contains(&more, b"\x1b7"),
+        "the pinned painter stopped:\n{}",
+        String::from_utf8_lossy(&more)
+    );
+}
+
+#[test]
+fn stopping_a_pinned_fetch_restores_the_region() {
+    let h = Harness::new();
+    let _run = h.start_pin(&["--fps", "2"]);
+    let stop = h.stop();
+    assert!(
+        contains(&stop, b"\x1b[r"),
+        "region not reset:\n{}",
+        String::from_utf8_lossy(&stop)
+    );
+    assert!(!h.registry().exists());
+}
+
+#[test]
+fn a_terminal_that_never_answers_the_cursor_query_plays_once() {
+    let h = Harness::new_without_dsr();
+    let (bytes, status) = h.run_line(&h.line_for(&["--fps", "20"]), Duration::from_millis(300));
+    assert_eq!(status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&bytes).contains("FAKE_OS"));
+    assert!(
+        !regions(&bytes).iter().any(|(_, bottom)| *bottom == 24),
+        "the fallback installed a pinned region:\n{}",
+        String::from_utf8_lossy(&bytes)
+    );
+    assert!(
+        !cursor_ups(&bytes).is_empty(),
+        "the fallback did not repaint in place:\n{}",
+        String::from_utf8_lossy(&bytes)
+    );
+}
+
+#[test]
+fn a_tall_fetch_warns_about_the_rows_that_do_not_fit() {
+    let h = Harness::new();
+    let line = format!("FAKE_INFO_ROWS=30 {}", h.line_for(&["--fps", "2"]));
+    let (bytes, status) = h.run_line(&line, Duration::from_millis(400));
+    assert_eq!(status.code(), Some(0));
+    let text = String::from_utf8_lossy(&bytes);
+    assert!(text.contains("fit above the prompt"), "{text}");
+    assert!(text.contains("--no-fetch"), "{text}");
+}
+
+#[test]
+fn the_strip_is_still_opt_in() {
+    let h = Harness::new();
+    let (plain, status) = h.run_line(&h.line_for(&["--fps", "2"]), Duration::from_millis(300));
     assert_eq!(status.code(), Some(0));
     assert!(!contains(&plain, b"\x1b[1;12r"));
 
@@ -591,7 +704,7 @@ fn the_strip_is_opt_in() {
 }
 
 #[test]
-fn inline_play_refuses_a_broken_fastfetch_with_a_hint() {
+fn pinned_play_refuses_a_broken_fastfetch_with_a_hint() {
     let h = Harness::new();
     let line = format!(
         "ASCIIFETCH_FASTFETCH=/bin/false {}",
@@ -601,6 +714,10 @@ fn inline_play_refuses_a_broken_fastfetch_with_a_hint() {
     let text = String::from_utf8_lossy(&bytes);
     assert_eq!(status.code(), Some(1), "expected a refusal:\n{text}");
     assert!(text.contains("--no-fetch"), "expected a hint:\n{text}");
+    assert!(
+        !contains(&bytes, b"\x1b[1;"),
+        "nothing may be drawn before the failure:\n{text}"
+    );
 }
 
 #[test]
@@ -895,6 +1012,12 @@ fn stop_repairs_a_sigkilled_painter() {
 fn no_cache_in_strip_mode_is_a_usage_error() {
     let h = Harness::new();
     assert_eq!(h.exit_code(&["--strip", "--no-cache"]), 2);
+}
+
+#[test]
+fn no_cache_in_pinned_mode_is_a_usage_error() {
+    let h = Harness::new();
+    assert_eq!(h.exit_code(&["--no-cache"]), 2);
 }
 
 #[test]

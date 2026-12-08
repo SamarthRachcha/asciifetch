@@ -137,17 +137,14 @@ pub fn frame_index(elapsed_ms: u64, fps: f32) -> u64 {
 }
 
 /// Rows kept for the shell below a pinned fetch.
-#[allow(dead_code)] // wired up by the pinned parent
 pub const MIN_SHELL: u16 = 6;
 /// The shortest block worth pinning.
-#[allow(dead_code)] // wired up by the pinned parent
 pub const MIN_BLOCK: u16 = 3;
 
 /// The tallest block a pinned fetch may use.
 ///
 /// A screen with no room for the block plus the shell is refused; `--full` is
 /// the way to show a taller fetch.
-#[allow(dead_code)] // wired up by the pinned parent
 pub fn pin_block_rows(rows: u16) -> anyhow::Result<u16> {
     if rows < MIN_SHELL + MIN_BLOCK {
         bail!("the terminal is too short for a pinned fetch (needs at least 9 rows; use --full)");
@@ -157,7 +154,6 @@ pub fn pin_block_rows(rows: u16) -> anyhow::Result<u16> {
 
 /// Where a pinned block lands, and how far the screen scrolls to make room.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[allow(dead_code)] // wired up by the pinned parent
 pub struct PinLayout {
     /// First row of the block.
     pub top: u16,
@@ -167,21 +163,12 @@ pub struct PinLayout {
     pub scroll: u16,
 }
 
-impl PinLayout {
-    /// First row of the shell's scroll region, directly below the block.
-    #[allow(dead_code)] // wired up by the pinned parent
-    pub fn shell_top(&self) -> u16 {
-        self.top + self.height
-    }
-}
-
 /// Place a block of `height` rows at `cursor_row`, scrolling only as far as
 /// needed to leave `MIN_SHELL` rows below it.
 ///
 /// `height` is clamped to what the screen can hold, and a cursor report from
 /// outside the screen is clamped into it. `scroll` is how far the content must
 /// move up for the block to sit at `top`.
-#[allow(dead_code)] // wired up by the pinned parent
 pub fn pin_layout(rows: u16, cursor_row: u16, height: u16) -> PinLayout {
     let usable = rows.saturating_sub(MIN_SHELL).max(1);
     let height = height.clamp(1, usable);
@@ -289,7 +276,7 @@ mod tests {
                 scroll: 0
             }
         );
-        assert_eq!(l.shell_top(), 15);
+        assert_eq!(l.top + l.height, 15);
     }
 
     #[test]
@@ -303,7 +290,7 @@ mod tests {
                 scroll: 13
             }
         );
-        assert_eq!(l.shell_top(), 19);
+        assert_eq!(l.top + l.height, 19);
     }
 
     #[test]
@@ -316,6 +303,6 @@ mod tests {
                 scroll: 4
             }
         );
-        assert_eq!(pin_layout(24, 24, 18).shell_top(), 19);
+        assert_eq!(pin_layout(24, 24, 18).top + 18, 19);
     }
 }

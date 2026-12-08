@@ -14,7 +14,6 @@ const TIMEOUT: Duration = Duration::from_millis(300);
 
 /// The row of the controlling terminal's cursor, or `None` when there is no
 /// tty, raw mode fails, or the terminal does not answer in time.
-#[allow(dead_code)] // consumed by the pinned parent
 pub fn cursor_row() -> Option<u16> {
     // `/dev/tty`, not stdin: a redirect such as `</dev/null` must not turn the
     // query into a hard failure.

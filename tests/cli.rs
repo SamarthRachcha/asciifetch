@@ -51,6 +51,15 @@ fn no_cache_in_strip_mode_is_a_usage_error_for_animations() {
 }
 
 #[test]
+fn no_cache_with_the_default_is_a_usage_error_for_animations() {
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_asciifetch"))
+        .args(["example.mp4", "--no-cache"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2));
+}
+
+#[test]
 fn version_exits_zero() {
     let out = bin().arg("-v").output().unwrap();
     assert!(out.status.success());

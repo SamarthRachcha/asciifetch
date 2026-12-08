@@ -73,7 +73,6 @@ pub fn teardown(rows: u16, strip: u16) -> Vec<u8> {
 
 /// Set up a pinned block: clear any stale region, then scroll up only when the
 /// block would otherwise leave the shell less than its reserved rows.
-#[allow(dead_code)] // wired up by the pinned parent
 pub fn pin_preamble(scroll: u16) -> Vec<u8> {
     let mut out = String::from("\x1b[r");
     if scroll > 0 {
@@ -84,7 +83,6 @@ pub fn pin_preamble(scroll: u16) -> Vec<u8> {
 
 /// One pinned repaint: save the cursor, re-assert the region below the block,
 /// clear and draw the block rows, and restore the cursor.
-#[allow(dead_code)] // wired up by the pinned painter
 pub fn pin_frame(rows: u16, top: u16, height: u16, lines: &[&str]) -> Vec<u8> {
     let shell_top = (top + height).min(rows);
     let mut out = String::new();
@@ -103,14 +101,12 @@ pub fn pin_frame(rows: u16, top: u16, height: u16, lines: &[&str]) -> Vec<u8> {
 }
 
 /// Park the cursor on the shell's first row, directly below the block.
-#[allow(dead_code)] // wired up by the pinned parent
 pub fn pin_finish(rows: u16, top: u16, height: u16) -> Vec<u8> {
     let shell_top = (top + height).min(rows);
     format!("\x1b[{shell_top};1H").into_bytes()
 }
 
 /// Release a pinned block: restore the margins and leave the last frame.
-#[allow(dead_code)] // wired up by the registry and the painter
 pub fn pin_teardown() -> &'static [u8] {
     release()
 }

@@ -19,7 +19,7 @@ pub struct Args {
     #[arg(value_name = "INPUT", required_unless_present = "stop")]
     pub input: Option<PathBuf>,
 
-    /// Play animated inputs full-screen (blocking) instead of once in place
+    /// Play animated inputs full-screen (blocking) instead of a pinned fetch
     #[arg(long)]
     pub full: bool,
 
@@ -27,7 +27,7 @@ pub struct Args {
     #[arg(long, conflicts_with = "full")]
     pub strip: bool,
 
-    /// Stop the live strip painter on this terminal
+    /// Stop the live painter (strip or pinned) on this terminal
     #[arg(long)]
     pub stop: bool,
 
@@ -47,7 +47,7 @@ pub struct Args {
     #[arg(long, value_parser = parse_fps)]
     pub fps: Option<f32>,
 
-    /// Loops; 0 = infinite (default: 1 in place, infinite with --full/--strip)
+    /// Loops; 0 = infinite (default: infinite; stills print once)
     #[arg(long = "loop")]
     pub loops: Option<u32>,
 
