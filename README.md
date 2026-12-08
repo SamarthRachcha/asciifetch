@@ -9,12 +9,13 @@ $ asciifetch example.mp4
 
 `asciifetch` probes the input with `ffprobe`, renders frames with
 [`ascii-image-converter`](https://github.com/TheZoraiz/ascii-image-converter),
-caches the ANSI frames, then plays them. Animated inputs play once in place,
-leaving the art beside the output of
-[fastfetch](https://github.com/fastfetch-cli/fastfetch) above your next prompt,
-like any other command. `--strip` keeps the animation alive in a strip at the
-bottom of the terminal while you keep working, and `--full` plays it blocking
-and full-screen. Stills always print one frame.
+caches the ANSI frames, then plays them. Animated inputs **pin the fetch**:
+the art and the output of
+[fastfetch](https://github.com/fastfetch-cli/fastfetch) are drawn where the
+command left the cursor and stay put, with your prompt directly below and the
+whole shell still usable underneath. `--strip` instead keeps the animation in a
+strip at the bottom of the terminal, and `--full` plays it blocking and
+full-screen. Stills always print one frame.
 
 ## Requirements
 
@@ -47,13 +48,13 @@ asciifetch <INPUT> [options]
 asciifetch --stop
 
   -W, --width N           art width in character cells (default: auto)
-  -H, --height N          art height in character cells
+  -H, --height N          art height in character cells (or a cap when pinned)
       --fps N             playback fps, 0.001-240 (default: source fps, capped at 30)
-      --loop N            loops; 0 = infinite (default 1 in place, infinite with --full/--strip; images print once)
+      --loop N            loops; 0 = infinite (default: infinite; images print once)
       --strip             keep the animation in a live strip below the prompt
       --strip-rows N      live strip height in rows (default: half the screen; needs --strip)
-      --full              play full-screen (blocking) instead of once in place
-      --stop              stop this terminal's strip and restore the screen
+      --full              play full-screen (blocking) instead of a pinned fetch
+      --stop              stop the live painter (strip or pinned) and restore the screen
   -C, --color             truecolor output (the default)
   -g, --grayscale
   -m, --map STR           custom character ramp
@@ -62,7 +63,7 @@ asciifetch --stop
       --fastfetch-args S  extra fastfetch arguments, appended last
       --backend <auto|native|compat>
       --no-key-exit       ignore keypresses (Ctrl-C still works)
-      --no-cache          render to a temporary directory (refused with --strip)
+      --no-cache          render to a temporary directory (refused with --strip or pinned)
       --clear-cache
       --cache-max-size SIZE   LRU cap, e.g. 2G (default 2G)
       --no-fetch          animation only (forces the compat backend)
@@ -70,34 +71,46 @@ asciifetch --stop
   -v, --version
 ```
 
-Animated inputs **play once in place** by default: the animation runs where
-your cursor is and the final art + info stay above the new prompt, the way
-`neofetch`/`fastfetch` behave. Any key or `Ctrl-C` stops it early. `--strip`
-instead hands the animation to a background painter in a reserved bottom strip
-and returns your prompt immediately; `--full` keeps the blocking full-screen
-playback. In `--full` and `--strip` mode video and GIF loop forever unless
+Animated inputs **pin the fetch** by default: the block is drawn below the
+command, your prompt comes back directly under it, and the animation loops above
+everything you type until you run `asciifetch --stop` (or `--loop N` plays that
+many passes and unpins, leaving the last frame). `--strip` instead hands the
+animation to a background painter in a reserved bottom strip, and `--full` keeps
+the blocking full-screen playback. `--full` and `--strip` loop forever unless
 `--loop N` says otherwise. Stills always print one frame and exit 0.
 
 ```bash
-asciifetch example.mp4                 # plays once, fetch stays above the prompt
+asciifetch example.mp4                 # pin the fetch above a live shell
 asciifetch example.mp4 --fps 60        # same, paced faster
+asciifetch example.mp4 --loop 2        # two passes, then leave the last frame
 asciifetch example.mp4 --strip         # live strip, prompt back at once
 asciifetch example.mp4 --strip --strip-rows 16
 asciifetch example.mp4 --strip --no-fetch  # live strip, art only (wider art)
 asciifetch example.mp4 --full --width 40   # blocking, fastfetch beside the art
 asciifetch loop.gif --full --fps 15 --loop 2
 asciifetch photo.png -b                # braille
-asciifetch --stop                      # stop the strip on this terminal
+asciifetch --stop                      # stop the pinned fetch or strip on this terminal
 ```
 
-**In-place playback.** The animation is redrawn in place at the cursor and the
-last frame is left on screen, so the fetch scrolls away with your history. The
-info column is captured once at launch and takes its natural width while the art
-keeps at least 20 cells; every line is clipped to the terminal so nothing wraps.
-`--fastfetch-args` selects the modules and `--no-fetch` leaves the art on its
-own. `--backend` has no effect here (the art is composited beside the captured
-info by the compat path). If fastfetch is missing or fails, the run refuses with
-a hint to use `--no-fetch`.
+**The pinned fetch (default).** The block is painted at the cursor, the rows
+below it become the shell's scroll region, and a detached painter repaints the
+block while you keep working. The info column is captured once at launch and
+takes its natural width while the art keeps at least 20 cells; every line is
+clipped to the terminal so nothing wraps. The block may use at most
+`rows - 6` rows so six remain for the shell; a taller fetch is capped with a
+warning naming `--no-fetch`/`--fastfetch-args`. `--fastfetch-args` selects the
+modules and `--no-fetch` leaves the art on its own. `--backend`,
+`--no-key-exit`, and `--info-interval` have no effect here (the art is
+composited beside the captured info by the compat path). If fastfetch is missing
+or fails, the run refuses with a hint to use `--no-fetch`. If the terminal never
+answers the cursor-position query, `asciifetch` falls back to playing the
+animation once in place.
+
+While pinned, output that scrolls out of the shell region does not enter the
+terminal's scrollback — that is the cost of keeping the block fixed. `Ctrl-L`
+can clear the block or reset the region; the painter re-asserts it every frame,
+and `--stop` (or `reset`) recovers. Closing the tab or resizing the terminal
+ends the painter.
 
 **The live strip (`--strip`).** The bottom `N` rows of the terminal are reserved
 with a scroll region; everything above stays a normal shell. The art sits on the
@@ -126,13 +139,14 @@ with `TOSTOP` set is unsupported.
 
 **Rendering width.** In full-screen mode, without `--width`, the art is sized
 from the terminal: `clamp(round_to_5(cols - 40), 20, 100)` cells, leaving room
-for the info column. In place, the art gets what remains after the captured
-info's natural width, with at least 20 cells for the art; the composed line is
-clipped to the terminal so it never wraps. In strip mode it starts from the
-terminal width minus a 2-cell gutter each side, capped at 160 cells, then gives
-the info column up to half of that; the art is fit to the strip height while
-preserving the source aspect. The width is part of the cache key; resizing the
-terminal mid-playback ends the strip (or is ignored until the next run).
+for the info column. Pinned (and the play-once fallback), the art gets what
+remains after the captured info's natural width, with at least 20 cells for the
+art; the composed line is clipped to the terminal so it never wraps. In strip
+mode it starts from the terminal width minus a 2-cell gutter each side, capped
+at 160 cells, then gives the info column up to half of that; the art is fit to
+the strip height while preserving the source aspect. The width is part of the
+cache key; resizing the terminal mid-playback ends the strip or pinned block (or
+is ignored until the next run).
 
 ## Backends
 
@@ -176,29 +190,33 @@ deleted out from under a running strip (on this terminal or another).
 
 | Code | Meaning |
 |------|---------|
-| 0    | finished, the play ended, the strip started, or the user pressed a key / Ctrl-C |
+| 0    | finished, the play ended, the strip or pinned fetch started, or the user pressed a key / Ctrl-C |
 | 1    | error (missing input, probe/render failure, fastfetch failure) |
-| 2    | usage error in strip mode (currently `--no-cache` with `--strip`) |
+| 2    | usage error (currently `--no-cache` without `--full`) |
 | 130  | terminated by a real `SIGINT` or `SIGTERM` |
 
 A terminal `Ctrl-C` is a normal keypress in raw mode and exits 0; a signal sent
 to the process exits 130. The terminal (cursor, raw mode) is restored on every
-catchable exit path, including panics. In strip mode the command exits 0 once
-the painter is running; the painter is a separate process, so its later exit
-does not change your shell's status. `SIGKILL` (`kill -9`) of a painter cannot
-be caught: run `asciifetch --stop` or `reset` to repair the region.
+catchable exit path, including panics. In strip and pinned mode the command
+exits 0 once the painter is running; the painter is a separate process, so its
+later exit does not change your shell's status. `SIGKILL` (`kill -9`) of a
+painter cannot be caught: run `asciifetch --stop` or `reset` to repair the
+region.
 
 ## Design
 
 The playback modes are specified and planned in the repository:
 
+- [Pinned default](docs/superpowers/specs/2026-12-08-pinned-fetch-design.md)
+  — why the fetch stays above a live shell, the cursor query, and the geometry.
 - [In-place default](docs/superpowers/specs/2026-12-08-in-place-default-design.md)
-  — why the default plays once above the prompt, and how it repaints.
+  — the earlier play-once default, now the fallback when the terminal cannot
+  report its cursor.
 - [Design](docs/superpowers/specs/2026-12-06-asciifetch-strip-design.md) — the
   bottom strip, scroll region, painter/registry, and accepted limitations.
 - [Info beside the art](docs/superpowers/specs/2026-12-07-strip-info-design.md)
   — the launch-time info snapshot, width budget, and composed paint.
-- [Plan](docs/superpowers/plans/2026-12-06-asciifetch-live-strip.md) — the
+- [Plan](docs/superpowers/plans/2026-12-08-pinned-fetch.md) — the pinned
   implementation steps and the tests that pin them.
 
 ## License

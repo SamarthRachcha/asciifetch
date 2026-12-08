@@ -4,11 +4,13 @@ Date: 2026-12-06
 Status: implemented
 Supersedes: nothing; extends `2026-12-01-asciifetch-design.md`
 
-> **Default changed 2026-12-08.** Animated inputs now play once in place by
-> default, leaving the fetch above the prompt. This strip is opt-in with
-> `--strip`; everything below still specifies strip mode, and the in-place
-> default is specified in
-> [2026-12-08-in-place-default-design.md](2026-12-08-in-place-default-design.md).
+> **Default changed 2026-12-08.** Animated inputs now pin the fetch above a
+> live shell by default. This strip is opt-in with `--strip`; everything below
+> still specifies strip mode, and the pinned default is specified in
+> [2026-12-08-pinned-fetch-design.md](2026-12-08-pinned-fetch-design.md). The
+> earlier play-once default is documented in
+> [2026-12-08-in-place-default-design.md](2026-12-08-in-place-default-design.md)
+> and survives as the fallback when the terminal cannot report its cursor.
 
 ## Intent
 
@@ -299,7 +301,7 @@ are unchanged. The manifest's `rows` records the height cap (or 0).
 
 | Flag | Meaning |
 |---|---|
-| (default, animated) | play once in place; fetch stays above the prompt |
+| (default, animated) | pinned fetch above a live shell (see the pinned design) |
 | (default, still) | unchanged: print one frame with info and exit |
 | `--strip` | live strip; returns the prompt at once |
 | `--full` | today's blocking full-screen backend (`compat`/`native`) |
