@@ -71,6 +71,50 @@ pub fn teardown(rows: u16, strip: u16) -> Vec<u8> {
     out.into_bytes()
 }
 
+/// Set up a pinned block: clear any stale region, then scroll up only when the
+/// block would otherwise leave the shell less than its reserved rows.
+#[allow(dead_code)] // wired up by the pinned parent
+pub fn pin_preamble(scroll: u16) -> Vec<u8> {
+    let mut out = String::from("\x1b[r");
+    if scroll > 0 {
+        let _ = write!(out, "\x1b[{scroll}S");
+    }
+    out.into_bytes()
+}
+
+/// One pinned repaint: save the cursor, re-assert the region below the block,
+/// clear and draw the block rows, and restore the cursor.
+#[allow(dead_code)] // wired up by the pinned painter
+pub fn pin_frame(rows: u16, top: u16, height: u16, lines: &[&str]) -> Vec<u8> {
+    let shell_top = (top + height).min(rows);
+    let mut out = String::new();
+    out.push_str("\x1b7");
+    let _ = write!(out, "\x1b[{shell_top};{rows}r");
+    for i in 0..height {
+        let row = top + i;
+        let _ = write!(out, "\x1b[{row};1H\x1b[2K");
+        if let Some(line) = lines.get(usize::from(i)) {
+            out.push_str(line);
+            out.push_str("\x1b[0m");
+        }
+    }
+    out.push_str("\x1b8");
+    out.into_bytes()
+}
+
+/// Park the cursor on the shell's first row, directly below the block.
+#[allow(dead_code)] // wired up by the pinned parent
+pub fn pin_finish(rows: u16, top: u16, height: u16) -> Vec<u8> {
+    let shell_top = (top + height).min(rows);
+    format!("\x1b[{shell_top};1H").into_bytes()
+}
+
+/// Release a pinned block: restore the margins and leave the last frame.
+#[allow(dead_code)] // wired up by the registry and the painter
+pub fn pin_teardown() -> &'static [u8] {
+    release()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -114,5 +158,37 @@ mod tests {
         );
         assert_eq!(release(), b"\x1b7\x1b[r\x1b8");
         assert_eq!(reset_margins(), b"\x1b[r");
+    }
+
+    #[test]
+    fn a_pinned_preamble_resets_margins_and_maybe_scrolls() {
+        assert_eq!(pin_preamble(0), b"\x1b[r".to_vec());
+        assert_eq!(pin_preamble(13), b"\x1b[r\x1b[13S".to_vec());
+    }
+
+    #[test]
+    fn a_pinned_frame_only_touches_its_rows_and_restores_the_cursor() {
+        let bytes = pin_frame(24, 3, 2, &["ab", "cd"]);
+        assert_eq!(
+            bytes,
+            b"\x1b7\x1b[5;24r\
+              \x1b[3;1H\x1b[2Kab\x1b[0m\
+              \x1b[4;1H\x1b[2Kcd\x1b[0m\
+              \x1b8"
+                .to_vec()
+        );
+        assert_eq!(pin_finish(24, 3, 2), b"\x1b[5;1H".to_vec());
+    }
+
+    #[test]
+    fn a_pinned_frame_ignores_lines_past_its_height() {
+        let bytes = pin_frame(24, 3, 1, &["a", "b", "c"]);
+        assert!(bytes.contains(&b'a'));
+        assert!(!bytes.contains(&b'b') && !bytes.contains(&b'c'));
+    }
+
+    #[test]
+    fn the_pinned_teardown_only_resets_margins() {
+        assert_eq!(pin_teardown(), b"\x1b7\x1b[r\x1b8");
     }
 }
