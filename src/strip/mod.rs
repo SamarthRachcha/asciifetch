@@ -126,7 +126,7 @@ pub fn run(args: &cli::Args, input: &Path, media: &MediaInfo) -> anyhow::Result<
         cols,
         start_pgrp: tty::process_group(),
         shell_pgrp: tty::parent_process_group().unwrap_or(0),
-        loops: args.loops,
+        loops: args.loops.unwrap_or(0),
         registry: &registry_path,
     });
     let mut child = match spawn(&argv) {

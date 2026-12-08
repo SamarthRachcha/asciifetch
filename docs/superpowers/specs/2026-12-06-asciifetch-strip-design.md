@@ -4,12 +4,18 @@ Date: 2026-12-06
 Status: implemented
 Supersedes: nothing; extends `2026-12-01-asciifetch-design.md`
 
+> **Default changed 2026-12-08.** Animated inputs now play once in place by
+> default, leaving the fetch above the prompt. This strip is opt-in with
+> `--strip`; everything below still specifies strip mode, and the in-place
+> default is specified in
+> [2026-12-08-in-place-default-design.md](2026-12-08-in-place-default-design.md).
+
 ## Intent
 
-Make the common case a **live animation that you can ignore**:
+Make a **live animation that you can ignore** available when you ask for it:
 
 ```bash
-asciifetch clip.mp4
+asciifetch --strip clip.mp4
 ```
 
 plays the animation in a reserved strip at the bottom of the terminal, returns
@@ -17,7 +23,8 @@ the prompt immediately, and keeps playing while the user runs normal commands in
 the same terminal. No tmux, no second window, no split command to remember.
 
 `asciifetch --full clip.mp4` keeps today's behaviour: the blocking
-animation-plus-fastfetch screen that exits on a key or `Ctrl-C`.
+animation-plus-fastfetch screen that exits on a key or `Ctrl-C`. Without either
+flag an animated input plays once in place (see the 2026-12-08 design).
 
 ## Why
 
@@ -29,8 +36,8 @@ the shell confined to the rows above it.
 
 ## Goals
 
-- Animated inputs default to a live strip; the prompt returns in well under a
-  second after a cache hit.
+- `--strip` opts an animated input into a live strip; the prompt returns in well
+  under a second after a cache hit.
 - The shell, its line editor, output scrolling, and `Ctrl-C` keep working.
 - Art is aspect-correct (no stretching) and centred in the strip.
 - Full-screen programs (`vim`, `less`, `man`, `ssh`, `top`) get a clean terminal.
@@ -292,10 +299,11 @@ are unchanged. The manifest's `rows` records the height cap (or 0).
 
 | Flag | Meaning |
 |---|---|
-| (default, animated) | live strip; returns the prompt |
+| (default, animated) | play once in place; fetch stays above the prompt |
 | (default, still) | unchanged: print one frame with info and exit |
+| `--strip` | live strip; returns the prompt at once |
 | `--full` | today's blocking full-screen backend (`compat`/`native`) |
-| `--strip-rows N` | strip height override, clamped to `3..=rows-2` |
+| `--strip-rows N` | strip height override, clamped to `3..=rows-2`; requires `--strip` |
 | `--stop` | stop this terminal's painter; `INPUT` optional |
 
 - `--no-cache` + strip mode is a usage error: the frames must outlive the parent

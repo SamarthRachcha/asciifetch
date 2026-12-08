@@ -188,6 +188,120 @@ fn run_compat_animated(
     }
 }
 
+/// Play a render once in place at the cursor, leaving the last frame on screen.
+///
+/// This is the default for animated inputs. Unlike full-screen playback it
+/// never homes or clears the screen: the block is redrawn by moving the cursor
+/// back over the lines already written, so the art and info stay ordinary
+/// output and the shell prompt appears directly below them.
+pub fn play_inline(
+    dir: &Path,
+    manifest: &Manifest,
+    opts: &RunOpts,
+    info: &[String],
+    term: &mut Terminal,
+) -> anyhow::Result<()> {
+    if manifest.frame_count == 0 {
+        return Ok(());
+    }
+    let cols = usize::from(term.size().0);
+
+    // A still has nothing to animate; paint it once where the cursor is.
+    if manifest.fps <= 0.0 {
+        let art = read_frame(dir, 0)?;
+        let lines = compose_inline(&art, info, cols);
+        paint_inline(&lines, 0)?;
+        finish_inline(!lines.is_empty())?;
+        return Ok(());
+    }
+
+    let start = Instant::now();
+    // A frame budget in nanoseconds, never below 1 ms, so a very high fps
+    // cannot turn this into a busy loop.
+    let frame_ns = (1_000_000_000.0 / f64::from(manifest.fps)) as u64;
+    let budget = Duration::from_nanos(frame_ns.max(1_000_000));
+    let mut drawn = 0usize;
+
+    loop {
+        let iteration_start = Instant::now();
+
+        let quit = if opts.no_key_exit {
+            term.should_quit_ctrl_c_only()?
+        } else {
+            term.should_quit()?
+        };
+        if quit {
+            break;
+        }
+
+        let elapsed_ms = start.elapsed().as_millis() as u64;
+        let Some(index) =
+            compat::frame_at(elapsed_ms, manifest.fps, manifest.frame_count, opts.loops)
+        else {
+            break;
+        };
+
+        let art = read_frame(dir, index)?;
+        let lines = compose_inline(&art, info, cols);
+        paint_inline(&lines, drawn)?;
+        drawn = lines.len();
+
+        let spent = iteration_start.elapsed();
+        if spent < budget {
+            std::thread::sleep(budget - spent);
+        }
+    }
+
+    finish_inline(drawn > 0)
+}
+
+/// Compose one frame beside the info and clip it to the terminal width.
+///
+/// Clipping keeps every logical line on one terminal row: a wrapped line would
+/// make the block taller than `lines.len()` and break the cursor-up repaint.
+fn compose_inline(art: &[String], info: &[String], cols: usize) -> Vec<String> {
+    let mut lines = compat::compose(art, info, 2);
+    for line in &mut lines {
+        *line = crate::ansi::clip_visible(line, cols);
+    }
+    lines
+}
+
+/// Repaint a composed block over the one already on screen.
+///
+/// `drawn` is the number of lines the previous paint wrote. The cursor rests on
+/// the block's last row (the last line is written without a newline), so moving
+/// up `drawn - 1` lands on its first row; `ESC[J` then erases any rows the new
+/// frame no longer fills. Keeping the cursor on the block, rather than below it,
+/// also survives the scroll that happens when the block reaches the bottom row.
+fn paint_inline(lines: &[String], drawn: usize) -> anyhow::Result<()> {
+    let stdout = std::io::stdout();
+    let mut out = stdout.lock();
+    if drawn > 1 {
+        write!(out, "\x1b[{}A\r\x1b[J", drawn - 1)?;
+    } else if drawn == 1 {
+        out.write_all(b"\r\x1b[J")?;
+    }
+    for (i, line) in lines.iter().enumerate() {
+        if i > 0 {
+            out.write_all(b"\r\n")?;
+        }
+        out.write_all(line.as_bytes())?;
+    }
+    out.flush()?;
+    Ok(())
+}
+
+/// Leave the cursor on a fresh line below the block so the prompt follows it.
+fn finish_inline(drawn: bool) -> anyhow::Result<()> {
+    if drawn {
+        let mut out = std::io::stdout().lock();
+        out.write_all(b"\r\n")?;
+        out.flush()?;
+    }
+    Ok(())
+}
+
 /// Read one cached frame, dropping exactly one trailing newline.
 fn read_frame(dir: &Path, index: u32) -> anyhow::Result<Vec<String>> {
     let path = crate::frames::frame_path(dir, index);
@@ -308,7 +422,9 @@ pub fn resolve(
 
     match choice {
         BackendChoice::Compat => Backend::Compat {
-            fastfetch: which("fastfetch").unwrap_or_else(|| PathBuf::from("fastfetch")),
+            fastfetch: existing_env()
+                .or_else(|| which("fastfetch"))
+                .unwrap_or_else(|| PathBuf::from("fastfetch")),
         },
         BackendChoice::Native => {
             let fastfetch_anim = existing_env()
@@ -429,6 +545,17 @@ mod tests {
     use crate::term::{FakeKeys, Key};
     use std::path::Path;
 
+    #[test]
+    fn inline_lines_never_wrap_past_the_terminal() {
+        let art = vec!["AAAA".to_string()];
+        let info = vec!["B".repeat(40)];
+        let lines = compose_inline(&art, &info, 12);
+        assert_eq!(lines.len(), 1);
+        assert!(crate::ansi::visible_width(&lines[0]) <= 12);
+        // The art survives; the info is what gets clipped.
+        assert!(lines[0].starts_with("AAAA"));
+    }
+
     fn manifest(fps: f32, frame_count: u32) -> Manifest {
         Manifest {
             schema: 1,
@@ -485,6 +612,17 @@ mod tests {
 
         let b = resolve(BackendChoice::Compat, Some("/env/ff"), |_| None, |_| true);
         assert!(matches!(b, Backend::Compat { .. }));
+
+        // A real override must also steer the compat compositor's info capture,
+        // not just the native backend.
+        let explicit = resolve(
+            BackendChoice::Compat,
+            Some(env.to_str().unwrap()),
+            |_| None,
+            |_| false,
+        );
+        assert!(matches!(b, Backend::Compat { .. }));
+        assert!(matches!(explicit, Backend::Compat { fastfetch } if fastfetch == want));
 
         // An explicit env override that does not exist must not become a broken Native.
         let b = resolve(

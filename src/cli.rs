@@ -19,9 +19,13 @@ pub struct Args {
     #[arg(value_name = "INPUT", required_unless_present = "stop")]
     pub input: Option<PathBuf>,
 
-    /// Play animated inputs full-screen (blocking) instead of in the live strip
+    /// Play animated inputs full-screen (blocking) instead of once in place
     #[arg(long)]
     pub full: bool,
+
+    /// Keep the animation playing in a live strip below the prompt
+    #[arg(long, conflicts_with = "full")]
+    pub strip: bool,
 
     /// Stop the live strip painter on this terminal
     #[arg(long)]
@@ -36,16 +40,16 @@ pub struct Args {
     pub height: Option<u16>,
 
     /// Height of the live strip in rows (default: half the screen)
-    #[arg(long = "strip-rows", value_name = "ROWS", value_parser = clap::value_parser!(u16).range(3..), conflicts_with = "full")]
+    #[arg(long = "strip-rows", value_name = "ROWS", requires = "strip", value_parser = clap::value_parser!(u16).range(3..))]
     pub strip_rows: Option<u16>,
 
     /// Playback fps (default: source fps, capped at 30)
     #[arg(long, value_parser = parse_fps)]
     pub fps: Option<f32>,
 
-    /// Loops; 0 = infinite (default 0; images always print once)
-    #[arg(long = "loop", default_value_t = 0)]
-    pub loops: u32,
+    /// Loops; 0 = infinite (default: 1 in place, infinite with --full/--strip)
+    #[arg(long = "loop")]
+    pub loops: Option<u32>,
 
     /// Truecolor output (the default; -g/-m/-b take precedence)
     #[arg(short = 'C', long)]
@@ -246,7 +250,7 @@ mod tests {
         assert_eq!(args.width, Some(40));
         assert_eq!(args.height, Some(20));
         assert_eq!(args.fps, Some(12.5));
-        assert_eq!(args.loops, 2);
+        assert_eq!(args.loops, Some(2));
         assert!(args.color && args.grayscale && args.braille);
         assert_eq!(args.map.as_deref(), Some(" .#@"));
         assert_eq!(args.info_interval_ms, 500);
@@ -266,19 +270,24 @@ mod tests {
     #[test]
     fn loop_is_the_documented_flag() {
         let args = Args::try_parse_from(["asciifetch", "in.mp4", "--loop", "2"]).unwrap();
-        assert_eq!(args.loops, 2);
+        assert_eq!(args.loops, Some(2));
         assert!(Args::try_parse_from(["asciifetch", "in.mp4", "--loops", "2"]).is_err());
+        assert_eq!(
+            Args::try_parse_from(["asciifetch", "in.mp4"])
+                .unwrap()
+                .loops,
+            None
+        );
     }
 
     #[test]
     fn stop_needs_no_input_and_full_and_strip_rows_conflict() {
         assert!(Args::try_parse_from(["asciifetch", "--stop"]).unwrap().stop);
         assert!(Args::try_parse_from(["asciifetch"]).is_err());
-        assert!(
-            Args::try_parse_from(["asciifetch", "in.mp4", "--full", "--strip-rows", "10"]).is_err()
-        );
+        assert!(Args::try_parse_from(["asciifetch", "in.mp4", "--full", "--strip"]).is_err());
+        assert!(Args::try_parse_from(["asciifetch", "in.mp4", "--strip-rows", "10"]).is_err());
         assert_eq!(
-            Args::try_parse_from(["asciifetch", "in.mp4", "--strip-rows", "10"])
+            Args::try_parse_from(["asciifetch", "in.mp4", "--strip", "--strip-rows", "10"])
                 .unwrap()
                 .strip_rows,
             Some(10)

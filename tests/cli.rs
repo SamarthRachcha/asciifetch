@@ -29,6 +29,7 @@ fn help_lists_every_documented_flag() {
         "--no-fetch",
         "-v, --version",
         "--full",
+        "--strip",
         "--stop",
         "--strip-rows",
     ] {
@@ -41,9 +42,9 @@ fn help_lists_every_documented_flag() {
 }
 
 #[test]
-fn no_cache_without_full_is_a_usage_error_for_animations() {
+fn no_cache_in_strip_mode_is_a_usage_error_for_animations() {
     let output = std::process::Command::new(env!("CARGO_BIN_EXE_asciifetch"))
-        .args(["example.mp4", "--no-cache"])
+        .args(["example.mp4", "--strip", "--no-cache"])
         .output()
         .unwrap();
     assert_eq!(output.status.code(), Some(2));

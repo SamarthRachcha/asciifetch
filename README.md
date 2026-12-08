@@ -9,10 +9,12 @@ $ asciifetch example.mp4
 
 `asciifetch` probes the input with `ffprobe`, renders frames with
 [`ascii-image-converter`](https://github.com/TheZoraiz/ascii-image-converter),
-caches the ANSI frames, then plays them. Animated inputs play in a live strip at
-the bottom of the current terminal while you keep working; stills and `--full`
-playback draw the art beside the output of
-[fastfetch](https://github.com/fastfetch-cli/fastfetch).
+caches the ANSI frames, then plays them. Animated inputs play once in place,
+leaving the art beside the output of
+[fastfetch](https://github.com/fastfetch-cli/fastfetch) above your next prompt,
+like any other command. `--strip` keeps the animation alive in a strip at the
+bottom of the terminal while you keep working, and `--full` plays it blocking
+and full-screen. Stills always print one frame.
 
 ## Requirements
 
@@ -47,9 +49,10 @@ asciifetch --stop
   -W, --width N           art width in character cells (default: auto)
   -H, --height N          art height in character cells
       --fps N             playback fps, 0.001-240 (default: source fps, capped at 30)
-      --loop N            loops; 0 = infinite (default 0; images print once)
-      --strip-rows N      live strip height in rows (default: half the screen)
-      --full              play full-screen (blocking) instead of in the strip
+      --loop N            loops; 0 = infinite (default 1 in place, infinite with --full/--strip; images print once)
+      --strip             keep the animation in a live strip below the prompt
+      --strip-rows N      live strip height in rows (default: half the screen; needs --strip)
+      --full              play full-screen (blocking) instead of once in place
       --stop              stop this terminal's strip and restore the screen
   -C, --color             truecolor output (the default)
   -g, --grayscale
@@ -59,7 +62,7 @@ asciifetch --stop
       --fastfetch-args S  extra fastfetch arguments, appended last
       --backend <auto|native|compat>
       --no-key-exit       ignore keypresses (Ctrl-C still works)
-      --no-cache          render to a temporary directory (needs --full)
+      --no-cache          render to a temporary directory (refused with --strip)
       --clear-cache
       --cache-max-size SIZE   LRU cap, e.g. 2G (default 2G)
       --no-fetch          animation only (forces the compat backend)
@@ -67,34 +70,47 @@ asciifetch --stop
   -v, --version
 ```
 
-Animated inputs play in a **live strip** at the bottom of the terminal by
-default: the command returns your shell prompt immediately and repaints the
-strip in the background. `--full` keeps the old blocking full-screen playback,
-where any key stops it; video and GIF loop forever there unless `--loop N`
-says otherwise. Stills always print one frame and exit 0.
+Animated inputs **play once in place** by default: the animation runs where
+your cursor is and the final art + info stay above the new prompt, the way
+`neofetch`/`fastfetch` behave. Any key or `Ctrl-C` stops it early. `--strip`
+instead hands the animation to a background painter in a reserved bottom strip
+and returns your prompt immediately; `--full` keeps the blocking full-screen
+playback. In `--full` and `--strip` mode video and GIF loop forever unless
+`--loop N` says otherwise. Stills always print one frame and exit 0.
 
 ```bash
-asciifetch example.mp4                 # live strip, prompt back at once
-asciifetch example.mp4 --strip-rows 16 # a taller strip
-asciifetch example.mp4 --no-fetch      # live strip, art only (wider art)
-asciifetch example.mp4 --full --width 40  # blocking, fastfetch beside the art
+asciifetch example.mp4                 # plays once, fetch stays above the prompt
+asciifetch example.mp4 --fps 60        # same, paced faster
+asciifetch example.mp4 --strip         # live strip, prompt back at once
+asciifetch example.mp4 --strip --strip-rows 16
+asciifetch example.mp4 --strip --no-fetch  # live strip, art only (wider art)
+asciifetch example.mp4 --full --width 40   # blocking, fastfetch beside the art
 asciifetch loop.gif --full --fps 15 --loop 2
 asciifetch photo.png -b                # braille
 asciifetch --stop                      # stop the strip on this terminal
 ```
 
-**The live strip.** The bottom `N` rows of the terminal are reserved with a
-scroll region; everything above stays a normal shell. The art sits on the left
-and the system info captured at launch sits beside it; `--strip-rows` sets the
-height (default `max(4, rows/2)`, clamped to `3..=rows-2`). The info is capped
-at half the strip's width and clipped to fit, and a block taller than the strip
-is clipped with a warning naming `--strip-rows`. The snapshot is taken once, so
-`--info-interval` has no effect here; `--fastfetch-args` selects the modules and
-`--no-fetch` keeps the strip art-only at full width. An explicit `-W`/`-H` crops
-the art rather than stretching it. Resizing the terminal ends the animation.
-`--backend` and `--no-key-exit` have no effect in strip mode, and `--no-cache`
-is refused unless you add `--full`. If fastfetch is missing or fails, the strip
-refuses to start and suggests `--no-fetch`.
+**In-place playback.** The animation is redrawn in place at the cursor and the
+last frame is left on screen, so the fetch scrolls away with your history. The
+info column is captured once at launch and takes its natural width while the art
+keeps at least 20 cells; every line is clipped to the terminal so nothing wraps.
+`--fastfetch-args` selects the modules and `--no-fetch` leaves the art on its
+own. `--backend` has no effect here (the art is composited beside the captured
+info by the compat path). If fastfetch is missing or fails, the run refuses with
+a hint to use `--no-fetch`.
+
+**The live strip (`--strip`).** The bottom `N` rows of the terminal are reserved
+with a scroll region; everything above stays a normal shell. The art sits on the
+left and the system info captured at launch sits beside it; `--strip-rows` sets
+the height (default `max(4, rows/2)`, clamped to `3..=rows-2`). The info is
+capped at half the strip's width and clipped to fit, and a block taller than the
+strip is clipped with a warning naming `--strip-rows`. The snapshot is taken
+once, so `--info-interval` has no effect here; `--fastfetch-args` selects the
+modules and `--no-fetch` keeps the strip art-only at full width. An explicit
+`-W`/`-H` crops the art rather than stretching it. Resizing the terminal ends
+the animation. `--backend` and `--no-key-exit` have no effect in strip mode, and
+`--no-cache` is refused unless you add `--full`. If fastfetch is missing or
+fails, the strip refuses to start and suggests `--no-fetch`.
 
 The strip is screen furniture, not a separate window: `clear` and `Ctrl-L` keep
 the shell usable but move new output to the top of the region, and closing the
@@ -110,11 +126,13 @@ with `TOSTOP` set is unsupported.
 
 **Rendering width.** In full-screen mode, without `--width`, the art is sized
 from the terminal: `clamp(round_to_5(cols - 40), 20, 100)` cells, leaving room
-for the info column. In strip mode it starts from the terminal width minus a
-2-cell gutter each side, capped at 160 cells, then gives the info column up to
-half of that; the art is fit to the strip height while preserving the source
-aspect. The width is part of the cache key; resizing the terminal mid-playback
-ends the strip (or is ignored until the next run with `--full`).
+for the info column. In place, the art gets what remains after the captured
+info's natural width, with at least 20 cells for the art; the composed line is
+clipped to the terminal so it never wraps. In strip mode it starts from the
+terminal width minus a 2-cell gutter each side, capped at 160 cells, then gives
+the info column up to half of that; the art is fit to the strip height while
+preserving the source aspect. The width is part of the cache key; resizing the
+terminal mid-playback ends the strip (or is ignored until the next run).
 
 ## Backends
 
@@ -158,9 +176,9 @@ deleted out from under a running strip (on this terminal or another).
 
 | Code | Meaning |
 |------|---------|
-| 0    | finished, the strip started, or the user pressed a key / Ctrl-C |
+| 0    | finished, the play ended, the strip started, or the user pressed a key / Ctrl-C |
 | 1    | error (missing input, probe/render failure, fastfetch failure) |
-| 2    | usage error in strip mode (currently `--no-cache` without `--full`) |
+| 2    | usage error in strip mode (currently `--no-cache` with `--strip`) |
 | 130  | terminated by a real `SIGINT` or `SIGTERM` |
 
 A terminal `Ctrl-C` is a normal keypress in raw mode and exits 0; a signal sent
@@ -172,8 +190,10 @@ be caught: run `asciifetch --stop` or `reset` to repair the region.
 
 ## Design
 
-The live strip is specified and planned in the repository:
+The playback modes are specified and planned in the repository:
 
+- [In-place default](docs/superpowers/specs/2026-12-08-in-place-default-design.md)
+  — why the default plays once above the prompt, and how it repaints.
 - [Design](docs/superpowers/specs/2026-12-06-asciifetch-strip-design.md) — the
   bottom strip, scroll region, painter/registry, and accepted limitations.
 - [Info beside the art](docs/superpowers/specs/2026-12-07-strip-info-design.md)

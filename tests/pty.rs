@@ -193,7 +193,7 @@ impl Harness {
     /// painter output).
     fn start(&self, extra: &[&str]) -> Run<'_> {
         let mut line = self.line_for(extra);
-        line.push_str(" --loop 0");
+        line.push_str(" --strip --loop 0");
 
         let (bytes, status) = self.run_line(&line, Duration::from_millis(1200));
         assert_eq!(
@@ -485,6 +485,36 @@ fn rows_inside_cursor_saves(bytes: &[u8]) -> Vec<u16> {
     rows
 }
 
+/// Every row count in an `ESC[<n>A` (cursor up) sequence.
+fn cursor_ups(bytes: &[u8]) -> Vec<u16> {
+    let mut rows = Vec::new();
+    let mut i = 0;
+    while i + 1 < bytes.len() {
+        if bytes[i] != 0x1b {
+            i += 1;
+            continue;
+        }
+        if bytes[i + 1] != b'[' {
+            i += 2;
+            continue;
+        }
+        let start = i + 2;
+        let mut j = start;
+        while j < bytes.len() && bytes[j].is_ascii_digit() {
+            j += 1;
+        }
+        if j > start
+            && j < bytes.len()
+            && bytes[j] == b'A'
+            && let Ok(n) = std::str::from_utf8(&bytes[start..j]).unwrap_or("").parse()
+        {
+            rows.push(n);
+        }
+        i = j + 1;
+    }
+    rows
+}
+
 fn pid_alive(pid: u32) -> bool {
     // SAFETY: signal 0 performs only an existence/permission check.
     let rc = unsafe { libc::kill(pid as i32, 0) };
@@ -496,6 +526,81 @@ fn wait_until_dead(pid: u32) {
     while pid_alive(pid) && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(20));
     }
+}
+
+#[test]
+fn the_default_plays_once_and_returns_to_the_shell() {
+    let h = Harness::new();
+    let (bytes, status) = h.run_line(&h.line_for(&["--fps", "20"]), Duration::from_millis(300));
+    let shown = String::from_utf8_lossy(&bytes);
+    assert_eq!(status.code(), Some(0), "the play failed:\n{shown}");
+    // No live strip: no scroll region, no painter, and no screen clear.
+    assert!(
+        !contains(&bytes, b"\x1b[1;12r"),
+        "the default reserved a strip:\n{shown}"
+    );
+    assert!(
+        !contains(&bytes, b"\x1b[H"),
+        "the default homed the cursor:\n{shown}"
+    );
+    // The animation repainted in place, above the prompt.
+    assert!(
+        !cursor_ups(&bytes).is_empty(),
+        "the play never repainted in place:\n{shown}"
+    );
+    assert!(
+        shown.contains("FAKE_OS: TestOS 0"),
+        "info missing:\n{shown}"
+    );
+}
+
+#[test]
+fn the_default_leaves_the_fetch_above_the_next_prompt() {
+    let h = Harness::new();
+    let (bytes, status) = h.run_line(&h.line_for(&["--fps", "20"]), Duration::from_millis(200));
+    assert_eq!(status.code(), Some(0));
+    let (after, status) = h.run_line("echo AFTER_PROMPT", Duration::from_millis(200));
+    assert_eq!(status.code(), Some(0));
+
+    let mut all = bytes;
+    all.extend_from_slice(&after);
+    let text = String::from_utf8_lossy(&all);
+    let fetch = text.find("FAKE_OS").expect("the fetch was never shown");
+    let prompt = text
+        .find("AFTER_PROMPT")
+        .expect("the next command never ran");
+    assert!(
+        fetch < prompt,
+        "the fetch must stay above the next prompt:\n{text}"
+    );
+}
+
+#[test]
+fn the_strip_is_opt_in() {
+    let h = Harness::new();
+    let (plain, status) = h.run_line(&h.line_for(&["--fps", "20"]), Duration::from_millis(200));
+    assert_eq!(status.code(), Some(0));
+    assert!(!contains(&plain, b"\x1b[1;12r"));
+
+    let run = h.start(&["--fps", "2"]);
+    assert!(
+        contains(&run.bytes, b"\x1b[1;12r"),
+        "`--strip` did not reserve a strip:\n{}",
+        String::from_utf8_lossy(&run.bytes)
+    );
+}
+
+#[test]
+fn inline_play_refuses_a_broken_fastfetch_with_a_hint() {
+    let h = Harness::new();
+    let line = format!(
+        "ASCIIFETCH_FASTFETCH=/bin/false {}",
+        h.line_for(&["--fps", "20"])
+    );
+    let (bytes, status) = h.run_line(&line, Duration::from_millis(300));
+    let text = String::from_utf8_lossy(&bytes);
+    assert_eq!(status.code(), Some(1), "expected a refusal:\n{text}");
+    assert!(text.contains("--no-fetch"), "expected a hint:\n{text}");
 }
 
 #[test]
@@ -578,7 +683,7 @@ fn a_forking_wrapper_keeps_the_strip_alive() {
     // pausing forever on the dead job's group.
     let line = format!(
         "sh -c '\"$@\"; true' _ {}",
-        h.line_for(&["--fps", "4", "--loop", "0"])
+        h.line_for(&["--strip", "--fps", "4", "--loop", "0"])
     );
     let (bytes, status) = h.run_line(&line, Duration::from_millis(600));
     assert_eq!(
@@ -630,7 +735,7 @@ fn a_broken_fastfetch_is_refused_with_a_hint() {
     let h = Harness::new();
     let line = format!(
         "ASCIIFETCH_FASTFETCH=/bin/false {}",
-        h.line_for(&["--loop", "0"])
+        h.line_for(&["--strip", "--loop", "0"])
     );
     let (bytes, status) = h.run_line(&line, Duration::from_millis(300));
     let text = String::from_utf8_lossy(&bytes);
@@ -659,7 +764,7 @@ fn a_tall_info_block_warns_about_the_clipped_rows() {
     let h = Harness::new();
     let line = format!(
         "FAKE_INFO_ROWS=30 {}",
-        h.line_for(&["--fps", "2", "--loop", "0"])
+        h.line_for(&["--strip", "--fps", "2", "--loop", "0"])
     );
     let (bytes, status) = h.run_line(&line, Duration::from_millis(1200));
     assert_eq!(status.code(), Some(0));
@@ -677,7 +782,7 @@ fn a_tall_info_block_warns_about_the_clipped_rows() {
 #[test]
 fn a_dumb_terminal_is_refused() {
     let h = Harness::new();
-    let line = format!("TERM=dumb {}", h.line_for(&["--loop", "0"]));
+    let line = format!("TERM=dumb {}", h.line_for(&["--strip", "--loop", "0"]));
     let (bytes, status) = h.run_line(&line, Duration::from_millis(200));
     let shown = String::from_utf8_lossy(&bytes);
     assert_eq!(status.code(), Some(1), "expected a refusal:\n{shown}");
@@ -688,7 +793,10 @@ fn a_dumb_terminal_is_refused() {
 fn a_terminal_shorter_than_five_rows_is_refused() {
     let h = Harness::new();
     h.set_size(80, 4);
-    let (bytes, status) = h.run_line(&h.line_for(&["--loop", "0"]), Duration::from_millis(200));
+    let (bytes, status) = h.run_line(
+        &h.line_for(&["--strip", "--loop", "0"]),
+        Duration::from_millis(200),
+    );
     let shown = String::from_utf8_lossy(&bytes);
     assert_eq!(status.code(), Some(1), "expected a refusal:\n{shown}");
     assert!(
@@ -700,7 +808,10 @@ fn a_terminal_shorter_than_five_rows_is_refused() {
 #[test]
 fn a_background_invocation_is_refused() {
     let h = Harness::new();
-    let line = format!("{} & wait $!; echo CODE:$?", h.line_for(&["--loop", "0"]));
+    let line = format!(
+        "{} & wait $!; echo CODE:$?",
+        h.line_for(&["--strip", "--loop", "0"])
+    );
     let (bytes, _status) = h.run_line(&line, Duration::from_millis(500));
     let shown = String::from_utf8_lossy(&bytes);
     assert!(shown.contains("CODE:1"), "expected a refusal:\n{shown}");
@@ -783,7 +894,7 @@ fn stop_repairs_a_sigkilled_painter() {
 #[test]
 fn no_cache_in_strip_mode_is_a_usage_error() {
     let h = Harness::new();
-    assert_eq!(h.exit_code(&["--no-cache"]), 2);
+    assert_eq!(h.exit_code(&["--strip", "--no-cache"]), 2);
 }
 
 #[test]

@@ -66,6 +66,28 @@ pub fn widths(available: u16, natural_info: u16, explicit_art: Option<u16>) -> (
     }
 }
 
+/// Split `available` cells between art and info for in-place playback.
+///
+/// Unlike the strip, the info may use everything left after the art's
+/// `MIN_ART`, so a one-shot fetch is not clipped to half the screen. An
+/// explicit art width wins; a leftover info column narrower than `MIN_INFO` is
+/// dropped and the art takes the whole width.
+pub fn inline_widths(available: u16, natural_info: u16, explicit_art: Option<u16>) -> (u16, u16) {
+    if natural_info == 0 {
+        return (explicit_art.unwrap_or(available).min(available), 0);
+    }
+    if let Some(art) = explicit_art {
+        return widths(available, natural_info, Some(art));
+    }
+    let info = natural_info.min(available.saturating_sub(INFO_GAP + MIN_ART));
+    let art = available.saturating_sub(INFO_GAP + info);
+    if info < MIN_INFO || art < MIN_ART {
+        (available, 0)
+    } else {
+        (art, info)
+    }
+}
+
 /// Whether the art should be sized by width or by a height cap.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Fit {
@@ -148,6 +170,21 @@ mod tests {
         assert_eq!(widths(30, 60, None), (30, 0)); // no room: art only
         assert_eq!(widths(75, 60, Some(40)), (40, 33)); // explicit width wins
         assert_eq!(widths(75, 60, Some(70)), (70, 0)); // leftover too narrow
+    }
+
+    #[test]
+    fn in_place_gives_the_info_its_natural_width_before_the_art() {
+        assert_eq!(inline_widths(75, 0, None), (75, 0));
+        // The info is not capped at half; the art keeps at least 20 cells.
+        assert_eq!(inline_widths(75, 60, None), (20, 53));
+        assert_eq!(inline_widths(100, 55, None), (43, 55));
+        assert_eq!(inline_widths(75, 20, None), (53, 20));
+        assert_eq!(inline_widths(30, 60, None), (20, 8));
+        // Too narrow for a useful info column: art takes everything.
+        assert_eq!(inline_widths(25, 60, None), (25, 0));
+        // An explicit art width wins, exactly as in the strip.
+        assert_eq!(inline_widths(75, 60, Some(40)), (40, 33));
+        assert_eq!(inline_widths(75, 60, Some(70)), (70, 0));
     }
 
     #[test]

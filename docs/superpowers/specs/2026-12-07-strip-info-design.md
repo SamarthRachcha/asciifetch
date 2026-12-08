@@ -2,7 +2,9 @@
 
 Status: implemented. Supersedes the strip's "art only" behaviour in
 [2026-12-06-asciifetch-strip-design.md](2026-12-06-asciifetch-strip-design.md);
-everything else in that design still holds.
+everything else in that design still holds. The in-place default added in
+[2026-12-08-in-place-default-design.md](2026-12-08-in-place-default-design.md)
+reuses the same capture-and-compose idea; "strip" below still means `--strip`.
 
 ## Intent
 
@@ -19,7 +21,7 @@ tick.
 ## What you see
 
 ```
-$ asciifetch clip.mp4
+$ asciifetch --strip clip.mp4
 … shell and command output as usual, above the strip …
 
        ..-=-:..            sam@host
