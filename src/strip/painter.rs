@@ -24,6 +24,15 @@ const PAUSE_POLL: Duration = Duration::from_millis(50);
 /// Never sleep longer than this, so input, signals, and pauses stay responsive.
 const MAX_SLEEP_MS: u64 = 33;
 
+/// Which part of the screen the painter owns.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Geometry {
+    /// The original bottom strip, `strip` rows tall.
+    Bottom { strip: u16 },
+    /// A block pinned at `top`, `height` rows tall, with the shell below it.
+    Pin { top: u16, height: u16 },
+}
+
 /// One thing the painter should do next.
 #[derive(Debug, PartialEq)]
 pub enum Action {
@@ -38,7 +47,7 @@ pub struct Args {
     /// The info column captured by the parent; empty when there is none.
     pub info: PathBuf,
     pub art_width: u16,
-    pub strip: u16,
+    pub geometry: Geometry,
     pub rows: u16,
     pub cols: u16,
     pub start_pgrp: i32,
@@ -63,10 +72,12 @@ where
 /// Parse the positional painter arguments (without the `__painter` marker).
 pub fn parse(argv: &[OsString]) -> anyhow::Result<Args> {
     let [
+        geometry,
         entry,
         info,
         art_width,
-        strip,
+        block,
+        top,
         rows,
         cols,
         start_pgrp,
@@ -75,13 +86,26 @@ pub fn parse(argv: &[OsString]) -> anyhow::Result<Args> {
         registry,
     ] = argv
     else {
-        bail!("the painter expects 10 positional arguments");
+        bail!("the painter expects 12 positional arguments");
+    };
+    let label = geometry
+        .to_str()
+        .context("painter geometry is not valid UTF-8")?;
+    let geometry = match label {
+        "bottom" => Geometry::Bottom {
+            strip: number(block, "strip")?,
+        },
+        "pin" => Geometry::Pin {
+            top: number(top, "top")?,
+            height: number(block, "height")?,
+        },
+        other => bail!("unknown painter geometry {other:?}"),
     };
     Ok(Args {
+        geometry,
         entry: PathBuf::from(entry),
         info: PathBuf::from(info),
         art_width: number(art_width, "art_width")?,
-        strip: number(strip, "strip")?,
         rows: number(rows, "rows")?,
         cols: number(cols, "cols")?,
         start_pgrp: number(start_pgrp, "start_pgrp")?,
@@ -96,7 +120,7 @@ pub struct LoadArgs<'a> {
     pub entry: &'a Path,
     pub info: &'a Path,
     pub art_width: u16,
-    pub strip: u16,
+    pub geometry: Geometry,
     pub rows: u16,
     pub cols: u16,
     pub start_pgrp: i32,
@@ -114,7 +138,7 @@ pub struct Painter {
     art_width: u16,
     frame_count: u32,
     fps: f32,
-    strip: u16,
+    geometry: Geometry,
     rows: u16,
     cols: u16,
     start_pgrp: i32,
@@ -189,13 +213,18 @@ impl Painter {
             art_width: args.art_width,
             frame_count: manifest.frame_count,
             fps: manifest.fps,
-            strip: args.strip,
+            geometry: args.geometry,
             rows: args.rows,
             cols: args.cols,
             start_pgrp: args.start_pgrp,
             shell_pgrp: args.shell_pgrp,
             loops: args.loops,
-            layout: geometry::layout(args.strip, args.cols, block_rows, block_cols),
+            layout: match args.geometry {
+                Geometry::Bottom { strip } => {
+                    geometry::layout(strip, args.cols, block_rows, block_cols)
+                }
+                Geometry::Pin { .. } => geometry::Layout { top: 0, left: 0 },
+            },
             last_index: None,
             anim_ms: 0,
             last_now_ms: 0,
@@ -292,7 +321,10 @@ impl Painter {
             .map(|line| ansi::clip_visible(line, width))
             .collect();
         let refs: Vec<&str> = clipped.iter().map(String::as_str).collect();
-        Ok(escape::frame(self.rows, self.strip, self.layout, &refs))
+        Ok(match self.geometry {
+            Geometry::Bottom { strip } => escape::frame(self.rows, strip, self.layout, &refs),
+            Geometry::Pin { top, height } => escape::pin_frame(self.rows, top, height, &refs),
+        })
     }
 
     /// Pad every art line to one width so the info column never moves, then
@@ -307,6 +339,18 @@ impl Painter {
             .map(|line| ansi::clip_visible(&ansi::pad_right(line, width), width))
             .collect();
         crate::backend::compat::compose(&padded, &self.info, usize::from(geometry::INFO_GAP))
+    }
+}
+
+/// The bytes a finishing painter leaves behind: a resize never addresses the
+/// old rows, a bottom strip is cleared, and a pinned block stays as output.
+pub fn teardown_bytes(geometry: Geometry, rows: u16, resized: bool) -> Vec<u8> {
+    if resized {
+        return escape::release().to_vec();
+    }
+    match geometry {
+        Geometry::Bottom { strip } => escape::teardown(rows, strip),
+        Geometry::Pin { .. } => escape::pin_teardown().to_vec(),
     }
 }
 
@@ -331,7 +375,7 @@ pub fn run(args: Args) -> anyhow::Result<i32> {
         entry: &args.entry,
         info: &args.info,
         art_width: args.art_width,
-        strip: args.strip,
+        geometry: args.geometry,
         rows: args.rows,
         cols: args.cols,
         start_pgrp: args.start_pgrp,
@@ -372,12 +416,7 @@ pub fn run(args: Args) -> anyhow::Result<i32> {
         }
     }
 
-    let tail = if resized {
-        // The old geometry is gone; never address rows that may no longer exist.
-        escape::release().to_vec()
-    } else {
-        escape::teardown(args.rows, args.strip)
-    };
+    let tail = teardown_bytes(args.geometry, args.rows, resized);
     let mut out = stdout.lock();
     let _ = out.write_all(&tail).and_then(|()| out.flush());
     drop(out);
@@ -406,13 +445,13 @@ mod tests {
     fn painter() -> (tempfile::TempDir, Painter) {
         let dir = tempfile::tempdir().unwrap();
         write_fixture(dir.path());
-        let p = load(dir.path(), 2, 24, 80, 100, 0, 0).unwrap();
+        let p = load(dir.path(), Geometry::Bottom { strip: 2 }, 24, 80, 100, 0, 0).unwrap();
         (dir, p)
     }
 
     fn load(
         dir: &Path,
-        strip: u16,
+        geometry: Geometry,
         rows: u16,
         cols: u16,
         start_pgrp: i32,
@@ -423,7 +462,7 @@ mod tests {
             entry: dir,
             info: Path::new(""),
             art_width: 2,
-            strip,
+            geometry,
             rows,
             cols,
             start_pgrp,
@@ -441,7 +480,7 @@ mod tests {
             entry: dir.path(),
             info: &info,
             art_width: 2,
-            strip: 2,
+            geometry: Geometry::Bottom { strip: 2 },
             rows: 24,
             cols: 80,
             start_pgrp: 100,
@@ -499,7 +538,7 @@ mod tests {
     fn finite_loops_exit_after_the_last_frame() {
         let dir = tempfile::tempdir().unwrap();
         write_fixture(dir.path());
-        let mut p = load(dir.path(), 2, 24, 80, 100, 0, 1).unwrap();
+        let mut p = load(dir.path(), Geometry::Bottom { strip: 2 }, 24, 80, 100, 0, 1).unwrap();
         let _ = p.tick(0, 100, (24, 80));
         let _ = p.tick(500, 100, (24, 80));
         assert_eq!(p.tick(1000, 100, (24, 80)), vec![Action::Exit]);
@@ -551,7 +590,16 @@ mod tests {
     fn the_reported_shell_group_is_never_re_adopted() {
         let dir = tempfile::tempdir().unwrap();
         write_fixture(dir.path());
-        let mut p = load(dir.path(), 2, 24, 80, 100, 200, 0).unwrap();
+        let mut p = load(
+            dir.path(),
+            Geometry::Bottom { strip: 2 },
+            24,
+            80,
+            100,
+            200,
+            0,
+        )
+        .unwrap();
         // The parent is still foreground: paint frame 0 right away.
         assert!(matches!(
             p.tick(0, 100, (24, 80)).as_slice(),
@@ -572,7 +620,16 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         write_fixture(dir.path());
         // Two frames at 2 fps: the loop ends once 1000 ms of active time pass.
-        let mut p = load(dir.path(), 2, 24, 80, 100, 200, 1).unwrap();
+        let mut p = load(
+            dir.path(),
+            Geometry::Bottom { strip: 2 },
+            24,
+            80,
+            100,
+            200,
+            1,
+        )
+        .unwrap();
         let _ = p.tick(0, 200, (24, 80));
         // A long command runs; none of its time may count.
         assert_eq!(
@@ -600,5 +657,47 @@ mod tests {
     fn a_resize_ends_the_painter() {
         let (_dir, mut p) = painter();
         assert_eq!(p.tick(0, 100, (25, 80)), vec![Action::Exit]);
+    }
+
+    #[test]
+    fn a_pinned_frame_only_addresses_the_block_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        write_fixture(dir.path());
+        let mut p = Painter::load(LoadArgs {
+            entry: dir.path(),
+            info: Path::new(""),
+            art_width: 2,
+            geometry: Geometry::Pin { top: 3, height: 2 },
+            rows: 24,
+            cols: 80,
+            start_pgrp: 100,
+            shell_pgrp: 0,
+            loops: 0,
+        })
+        .unwrap();
+        match p.tick(0, 100, (24, 80)).as_slice() {
+            [Action::Write(bytes)] => assert_eq!(
+                bytes.as_slice(),
+                &b"\x1b7\x1b[5;24r\x1b[3;1H\x1b[2Kaa\x1b[0m\
+                  \x1b[4;1H\x1b[2Kaa\x1b[0m\x1b8"[..]
+            ),
+            other => panic!("expected one frame, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_pinned_teardown_leaves_the_frame_and_a_bottom_one_clears_it() {
+        assert_eq!(
+            teardown_bytes(Geometry::Pin { top: 7, height: 12 }, 24, false),
+            escape::pin_teardown().to_vec()
+        );
+        assert_eq!(
+            teardown_bytes(Geometry::Bottom { strip: 12 }, 24, false),
+            escape::teardown(24, 12)
+        );
+        assert_eq!(
+            teardown_bytes(Geometry::Pin { top: 7, height: 12 }, 24, true),
+            escape::release().to_vec()
+        );
     }
 }

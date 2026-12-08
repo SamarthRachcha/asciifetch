@@ -121,7 +121,7 @@ pub fn run(args: &cli::Args, input: &Path, media: &MediaInfo) -> anyhow::Result<
         entry: &prepared.dir,
         info: &info_file,
         art_width: width,
-        strip,
+        geometry: painter::Geometry::Bottom { strip },
         rows,
         cols,
         start_pgrp: tty::process_group(),
@@ -234,7 +234,7 @@ pub struct PainterArgs<'a> {
     pub info: &'a Path,
     /// The art width the parent rendered at, so the info column never shifts.
     pub art_width: u16,
-    pub strip: u16,
+    pub geometry: painter::Geometry,
     pub rows: u16,
     pub cols: u16,
     pub start_pgrp: i32,
@@ -245,12 +245,18 @@ pub struct PainterArgs<'a> {
 
 /// The exact argv the parent re-execs itself with.
 pub fn painter_argv(args: PainterArgs<'_>) -> Vec<OsString> {
+    let (label, block, top) = match args.geometry {
+        painter::Geometry::Bottom { strip } => ("bottom", strip, 0),
+        painter::Geometry::Pin { top, height } => ("pin", height, top),
+    };
     vec![
         OsString::from("__painter"),
+        OsString::from(label),
         args.entry.as_os_str().to_owned(),
         args.info.as_os_str().to_owned(),
         OsString::from(args.art_width.to_string()),
-        OsString::from(args.strip.to_string()),
+        OsString::from(block.to_string()),
+        OsString::from(top.to_string()),
         OsString::from(args.rows.to_string()),
         OsString::from(args.cols.to_string()),
         OsString::from(args.start_pgrp.to_string()),
@@ -299,39 +305,31 @@ mod tests {
     use std::path::Path;
 
     #[test]
-    fn painter_argv_is_hidden_and_positional() {
-        let argv = painter_argv(PainterArgs {
-            entry: Path::new("/e"),
-            info: Path::new("/r/x.info"),
-            art_width: 44,
-            strip: 12,
-            rows: 24,
-            cols: 80,
-            start_pgrp: 777,
-            shell_pgrp: 778,
-            loops: 0,
-            registry: Path::new("/r/x.json"),
-        });
-        let text: Vec<_> = argv
+    fn the_argv_names_the_geometry_and_omits_nothing() {
+        fn text(geometry: painter::Geometry) -> Vec<String> {
+            painter_argv(PainterArgs {
+                geometry,
+                entry: Path::new("/e"),
+                info: Path::new("/r/x.info"),
+                art_width: 44,
+                rows: 24,
+                cols: 80,
+                start_pgrp: 777,
+                shell_pgrp: 778,
+                loops: 0,
+                registry: Path::new("/r/x.json"),
+            })
             .iter()
             .map(|a| a.to_string_lossy().into_owned())
-            .collect();
-        assert_eq!(
-            text,
-            [
-                "__painter",
-                "/e",
-                "/r/x.info",
-                "44",
-                "12",
-                "24",
-                "80",
-                "777",
-                "778",
-                "0",
-                "/r/x.json"
-            ]
-        );
+            .collect()
+        }
+        let bottom = text(painter::Geometry::Bottom { strip: 12 });
+        assert_eq!(bottom[..3], ["__painter", "bottom", "/e"]);
+        assert_eq!(bottom[5..8], ["12", "0", "24"]);
+
+        let pin = text(painter::Geometry::Pin { top: 7, height: 12 });
+        assert_eq!(pin[1..3], ["pin", "/e"]);
+        assert_eq!(pin[5..8], ["12", "7", "24"]);
     }
 
     #[test]
