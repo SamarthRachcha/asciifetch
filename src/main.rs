@@ -1,6 +1,7 @@
 mod ansi;
 mod backend;
 mod cache;
+mod chars;
 mod cli;
 mod dsr;
 mod frames;
