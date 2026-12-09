@@ -1,11 +1,13 @@
 # In-place default: play once, leave the fetch above the prompt
 
 Date: 2026-12-08
-Status: implemented; restored as the default on 2026-12-09 after the pinned
-mode became opt-in ([2026-12-08-pinned-fetch-design.md](2026-12-08-pinned-fetch-design.md)).
+Status: implemented, then superseded as the default by
+[2026-12-08-pinned-fetch-design.md](2026-12-08-pinned-fetch-design.md); the
+playback section below now describes only the fallback used when the terminal
+does not answer the cursor-position query.
 Supersedes: the "animated inputs default to a live strip" part of
 [2026-12-06-asciifetch-strip-design.md](2026-12-06-asciifetch-strip-design.md);
-strip mode itself is unchanged and requires `--strip`.
+strip mode itself is unchanged and now requires `--strip`.
 
 ## Intent
 

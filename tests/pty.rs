@@ -223,11 +223,9 @@ impl Harness {
         }
     }
 
-    /// Start the opt-in pinned fetch and wait for the parent to exit.
+    /// Start the pinned default and wait for the parent to exit.
     fn start_pin(&self, extra: &[&str]) -> Run<'_> {
-        let mut args = vec!["--pin"];
-        args.extend_from_slice(extra);
-        let line = self.line_for(&args);
+        let line = self.line_for(extra);
         let (bytes, status) = self.run_line(&line, Duration::from_millis(1200));
         assert_eq!(
             status.code(),
@@ -601,77 +599,42 @@ fn wait_until_dead(pid: u32) {
 }
 
 #[test]
-fn the_default_plays_once_and_returns_to_the_shell() {
+fn the_default_pins_the_fetch_above_the_prompt() {
     let h = Harness::new();
-    let (bytes, status) = h.run_line(&h.line_for(&["--fps", "20"]), Duration::from_millis(300));
-    let shown = String::from_utf8_lossy(&bytes);
-    assert_eq!(status.code(), Some(0), "the play failed:\n{shown}");
-    // No live strip or pin: no scroll region and no screen clear.
+    let (bytes, status) = h.run_line(&h.line_for(&["--fps", "2"]), Duration::from_millis(400));
+    assert_eq!(
+        status.code(),
+        Some(0),
+        "the pinned parent failed:\n{}",
+        String::from_utf8_lossy(&bytes)
+    );
+    // A region below the block, never the bottom strip's ESC[1;12r.
     assert!(
         !contains(&bytes, b"\x1b[1;12r"),
-        "the default reserved a strip:\n{shown}"
+        "the default reserved a bottom strip:\n{}",
+        String::from_utf8_lossy(&bytes)
     );
+    let regions = regions(&bytes);
+    // The pinned region ends at the last row; the bottom strip's ends above it.
     assert!(
-        !regions(&bytes).iter().any(|(_, bottom)| *bottom == 24),
-        "the default pinned a block:\n{shown}"
+        regions.iter().any(|(_, bottom)| *bottom == 24),
+        "no pinned region in {regions:?}:\n{}",
+        String::from_utf8_lossy(&bytes)
     );
-    assert!(
-        !contains(&bytes, b"\x1b[H"),
-        "the default homed the cursor:\n{shown}"
-    );
-    // The animation repainted in place, above the prompt.
-    assert!(
-        !cursor_ups(&bytes).is_empty(),
-        "the play never repainted in place:\n{shown}"
-    );
-    assert!(
-        shown.contains("FAKE_OS: TestOS 0"),
-        "info missing:\n{shown}"
-    );
-}
+    assert!(String::from_utf8_lossy(&bytes).contains("FAKE_OS: TestOS 0"));
 
-#[test]
-fn the_default_leaves_the_fetch_above_the_next_prompt() {
-    let h = Harness::new();
-    let (bytes, status) = h.run_line(&h.line_for(&["--fps", "20"]), Duration::from_millis(200));
-    assert_eq!(status.code(), Some(0));
-    let (after, status) = h.run_line("echo AFTER_PROMPT", Duration::from_millis(200));
-    assert_eq!(status.code(), Some(0));
-
+    let (after, _) = h.run_line("echo AFTER_PROMPT", Duration::from_millis(200));
     let mut all = bytes;
     all.extend_from_slice(&after);
     let text = String::from_utf8_lossy(&all);
-    let fetch = text.find("FAKE_OS").expect("the fetch was never shown");
-    let prompt = text
-        .find("AFTER_PROMPT")
-        .expect("the next command never ran");
     assert!(
-        fetch < prompt,
-        "the fetch must stay above the next prompt:\n{text}"
+        text.find("FAKE_OS").unwrap() < text.find("AFTER_PROMPT").unwrap(),
+        "the fetch must stay above the prompt:\n{text}"
     );
 }
 
 #[test]
-fn the_pin_is_opt_in() {
-    let h = Harness::new();
-    let (plain, status) = h.run_line(&h.line_for(&["--fps", "20"]), Duration::from_millis(300));
-    assert_eq!(status.code(), Some(0));
-    assert!(
-        !regions(&plain).iter().any(|(_, bottom)| *bottom == 24),
-        "the default pinned a block:\n{}",
-        String::from_utf8_lossy(&plain)
-    );
-
-    let run = h.start_pin(&["--fps", "2"]);
-    assert!(
-        regions(&run.bytes).iter().any(|(_, bottom)| *bottom == 24),
-        "`--pin` did not reserve a block:\n{}",
-        String::from_utf8_lossy(&run.bytes)
-    );
-}
-
-#[test]
-fn the_pin_keeps_its_painter_alive() {
+fn the_default_keeps_its_painter_alive() {
     let h = Harness::new();
     let _run = h.start_pin(&["--fps", "4"]);
     assert!(pid_alive(h.read_pid()));
@@ -699,10 +662,7 @@ fn stopping_a_pinned_fetch_restores_the_region() {
 #[test]
 fn a_terminal_that_never_answers_the_cursor_query_plays_once() {
     let h = Harness::new_without_dsr();
-    let (bytes, status) = h.run_line(
-        &h.line_for(&["--pin", "--fps", "20"]),
-        Duration::from_millis(300),
-    );
+    let (bytes, status) = h.run_line(&h.line_for(&["--fps", "20"]), Duration::from_millis(300));
     assert_eq!(status.code(), Some(0));
     assert!(String::from_utf8_lossy(&bytes).contains("FAKE_OS"));
     assert!(
@@ -720,7 +680,7 @@ fn a_terminal_that_never_answers_the_cursor_query_plays_once() {
 #[test]
 fn a_tall_fetch_warns_about_the_rows_that_do_not_fit() {
     let h = Harness::new();
-    let line = format!("FAKE_INFO_ROWS=30 {}", h.line_for(&["--pin", "--fps", "2"]));
+    let line = format!("FAKE_INFO_ROWS=30 {}", h.line_for(&["--fps", "2"]));
     let (bytes, status) = h.run_line(&line, Duration::from_millis(400));
     assert_eq!(status.code(), Some(0));
     let text = String::from_utf8_lossy(&bytes);
@@ -729,9 +689,9 @@ fn a_tall_fetch_warns_about_the_rows_that_do_not_fit() {
 }
 
 #[test]
-fn the_strip_is_opt_in() {
+fn the_strip_is_still_opt_in() {
     let h = Harness::new();
-    let (plain, status) = h.run_line(&h.line_for(&["--fps", "20"]), Duration::from_millis(200));
+    let (plain, status) = h.run_line(&h.line_for(&["--fps", "2"]), Duration::from_millis(300));
     assert_eq!(status.code(), Some(0));
     assert!(!contains(&plain, b"\x1b[1;12r"));
 
@@ -744,24 +704,11 @@ fn the_strip_is_opt_in() {
 }
 
 #[test]
-fn inline_play_refuses_a_broken_fastfetch_with_a_hint() {
-    let h = Harness::new();
-    let line = format!(
-        "ASCIIFETCH_FASTFETCH=/bin/false {}",
-        h.line_for(&["--fps", "20"])
-    );
-    let (bytes, status) = h.run_line(&line, Duration::from_millis(300));
-    let text = String::from_utf8_lossy(&bytes);
-    assert_eq!(status.code(), Some(1), "expected a refusal:\n{text}");
-    assert!(text.contains("--no-fetch"), "expected a hint:\n{text}");
-}
-
-#[test]
 fn pinned_play_refuses_a_broken_fastfetch_with_a_hint() {
     let h = Harness::new();
     let line = format!(
         "ASCIIFETCH_FASTFETCH=/bin/false {}",
-        h.line_for(&["--pin", "--fps", "20"])
+        h.line_for(&["--fps", "20"])
     );
     let (bytes, status) = h.run_line(&line, Duration::from_millis(300));
     let text = String::from_utf8_lossy(&bytes);
@@ -1070,13 +1017,7 @@ fn no_cache_in_strip_mode_is_a_usage_error() {
 #[test]
 fn no_cache_in_pinned_mode_is_a_usage_error() {
     let h = Harness::new();
-    assert_eq!(h.exit_code(&["--pin", "--no-cache"]), 2);
-}
-
-#[test]
-fn no_cache_is_allowed_for_the_default_play_once() {
-    let h = Harness::new();
-    assert_eq!(h.exit_code(&["--fps", "20", "--no-cache"]), 0);
+    assert_eq!(h.exit_code(&["--no-cache"]), 2);
 }
 
 #[test]
