@@ -114,6 +114,27 @@ pub fn fit(src_w: u32, src_h: u32, cols: u16, cap: u16) -> Fit {
     }
 }
 
+/// The art height cap for a pinned block.
+///
+/// An explicit `-H` wins but is never allowed past the usable rows. Without it
+/// the art is fit to `max_block` even when `-W` fixes the width, so a tall
+/// source is scaled instead of rendered only to be cropped.
+pub fn pin_cap(
+    explicit: Option<u16>,
+    src_w: u32,
+    src_h: u32,
+    art_width: u16,
+    max_block: u16,
+) -> Option<u16> {
+    if let Some(height) = explicit {
+        return Some(height.min(max_block));
+    }
+    match fit(src_w, src_h, art_width, max_block) {
+        Fit::Width => None,
+        Fit::Height { cap } => Some(cap),
+    }
+}
+
 /// Where the art sits inside the strip.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Layout {
@@ -304,5 +325,16 @@ mod tests {
             }
         );
         assert_eq!(pin_layout(24, 24, 18).top + 18, 19);
+    }
+
+    #[test]
+    fn a_pinned_height_cap_respects_the_block_and_the_aspect() {
+        // An explicit `-H` never grows the block past the usable rows.
+        assert_eq!(pin_cap(Some(40), 1280, 720, 60, 18), Some(18));
+        assert_eq!(pin_cap(Some(10), 1280, 720, 60, 18), Some(10));
+        // A tall source narrowed by `-W` is still fit by height: no silent crop.
+        assert_eq!(pin_cap(None, 1280, 720, 100, 18), Some(18));
+        // A short, wide source binds by width and needs no cap.
+        assert_eq!(pin_cap(None, 1920, 400, 60, 18), None);
     }
 }

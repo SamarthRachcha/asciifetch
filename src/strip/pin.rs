@@ -118,18 +118,9 @@ pub fn run(args: &cli::Args, input: &Path, media: &MediaInfo) -> anyhow::Result<
 
     let fps = args.fps.unwrap_or(media.fps.min(30.0)).max(0.001);
     // `-H` is an aspect-preserving cap here, exactly as in strip mode. Without
-    // it the art is fit to the usable block height, so it is not rendered only
-    // to be cropped.
-    let cap = if let Some(height) = args.height {
-        Some(height.min(max_block))
-    } else if args.width.is_some() {
-        None
-    } else {
-        match geometry::fit(media.width, media.height, art_width, max_block) {
-            geometry::Fit::Width => None,
-            geometry::Fit::Height { cap } => Some(cap),
-        }
-    };
+    // it the art is fit to the usable block height even when `-W` fixes the
+    // width, so it is never rendered only to be cropped.
+    let cap = geometry::pin_cap(args.height, media.width, media.height, art_width, max_block);
     let opts = frames::render_options(args, art_width, None, cap, fps);
     let prepared = frames::prepare(input, media, &opts, args.no_cache, args.cache_max_size)?;
 
