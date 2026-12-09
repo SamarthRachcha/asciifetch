@@ -19,9 +19,13 @@ pub struct Args {
     #[arg(value_name = "INPUT", required_unless_present = "stop")]
     pub input: Option<PathBuf>,
 
-    /// Play animated inputs full-screen (blocking) instead of a pinned fetch
+    /// Play animated inputs full-screen (blocking) instead of in place
     #[arg(long)]
     pub full: bool,
+
+    /// Keep the fetch pinned above a live shell until --stop (animated inputs)
+    #[arg(long, conflicts_with_all = ["full", "strip"])]
+    pub pin: bool,
 
     /// Keep the animation playing in a live strip below the prompt
     #[arg(long, conflicts_with = "full")]
@@ -47,7 +51,7 @@ pub struct Args {
     #[arg(long, value_parser = parse_fps)]
     pub fps: Option<f32>,
 
-    /// Loops; 0 = infinite (default: infinite; stills print once)
+    /// Loops; 0 = infinite (default: 1 in place, infinite with --full/--strip/--pin)
     #[arg(long = "loop")]
     pub loops: Option<u32>,
 
@@ -292,6 +296,18 @@ mod tests {
                 .strip_rows,
             Some(10)
         );
+    }
+
+    #[test]
+    fn pin_is_opt_in_and_conflicts_with_the_other_live_modes() {
+        assert!(!Args::try_parse_from(["asciifetch", "in.mp4"]).unwrap().pin);
+        assert!(
+            Args::try_parse_from(["asciifetch", "in.mp4", "--pin"])
+                .unwrap()
+                .pin
+        );
+        assert!(Args::try_parse_from(["asciifetch", "in.mp4", "--pin", "--full"]).is_err());
+        assert!(Args::try_parse_from(["asciifetch", "in.mp4", "--pin", "--strip"]).is_err());
     }
 
     #[test]

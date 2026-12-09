@@ -1,12 +1,18 @@
 # Pinned fetch: the art stays above the prompt while the shell keeps working
 
 Date: 2026-12-08
-Status: implemented
-Supersedes the playback behaviour of
-[2026-12-08-in-place-default-design.md](2026-12-08-in-place-default-design.md);
-the bottom strip in
+Status: implemented as the opt-in `--pin` mode (2026-12-09)
+Supersedes: nothing. The default returned to play-once in place
+([2026-12-08-in-place-default-design.md](2026-12-08-in-place-default-design.md));
+this design now specifies `--pin`. The bottom strip in
 [2026-12-06-asciifetch-strip-design.md](2026-12-06-asciifetch-strip-design.md)
 is unchanged and stays behind `--strip`.
+
+> **Opt-in, not default.** The sections below were written when this mode was
+> the default. It is now `--pin`, because a tall block leaves the shell only
+> the rows below it: output scrolls out of that area (and never enters
+> scrollback), so ordinary commands lose their history. Read "by default" here
+> as "when `--pin` is given".
 
 ## Intent
 

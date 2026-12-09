@@ -27,6 +27,7 @@ fn help_lists_every_documented_flag() {
         "--clear-cache",
         "--cache-max-size",
         "--no-fetch",
+        "--pin",
         "-v, --version",
         "--full",
         "--strip",
@@ -51,12 +52,22 @@ fn no_cache_in_strip_mode_is_a_usage_error_for_animations() {
 }
 
 #[test]
-fn no_cache_with_the_default_is_a_usage_error_for_animations() {
+fn no_cache_is_refused_only_for_the_pinned_and_strip_modes() {
     let output = std::process::Command::new(env!("CARGO_BIN_EXE_asciifetch"))
         .args(["example.mp4", "--no-cache"])
         .output()
         .unwrap();
-    assert_eq!(output.status.code(), Some(2));
+    assert_ne!(
+        output.status.code(),
+        Some(2),
+        "the default play-once must accept --no-cache"
+    );
+
+    let pinned = std::process::Command::new(env!("CARGO_BIN_EXE_asciifetch"))
+        .args(["example.mp4", "--pin", "--no-cache"])
+        .output()
+        .unwrap();
+    assert_eq!(pinned.status.code(), Some(2));
 }
 
 #[test]

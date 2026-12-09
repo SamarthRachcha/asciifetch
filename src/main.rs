@@ -70,14 +70,16 @@ fn run(mut args: cli::Args) -> anyhow::Result<i32> {
     // does not depend on stdout being a tty.
     let media = probe::probe(&input)?;
 
-    // Animated inputs pin the fetch above a live shell by default; `--strip`
+    // Animated inputs play once in place by default so the fetch stays above
+    // the next prompt; `--pin` keeps it pinned above a live shell, `--strip`
     // keeps the live bottom strip, and `--full` keeps the blocking full-screen
     // playback. Stills always print once.
     let animated = media.kind == MediaKind::Animated;
     let strip_mode = animated && args.strip;
-    let pinned = animated && !args.full && !args.strip;
+    let pinned = animated && args.pin;
+    let inline = animated && !args.full && !args.strip && !args.pin;
     if (strip_mode || pinned) && args.no_cache {
-        eprintln!("asciifetch: --no-cache needs --full");
+        eprintln!("asciifetch: --no-cache needs the in-place or --full mode");
         return Ok(2);
     }
     if args.clear_cache {
@@ -96,8 +98,9 @@ fn run(mut args: cli::Args) -> anyhow::Result<i32> {
     }
 
     let mut term = Terminal::enter()?;
-    // Stills and `--full` keep the existing full-screen compositor.
-    let code = run_playback(&args, &media, &mut term)?;
+    // Animated, non-`--full` runs paint once in place; everything else keeps
+    // the existing full-screen compositor.
+    let code = run_playback(&args, &media, &mut term, inline)?;
     // Restore cursor/mode before the process exits (never exit while alive).
     drop(term);
     Ok(code)
@@ -107,22 +110,26 @@ fn run_playback(
     args: &cli::Args,
     media: &probe::MediaInfo,
     term: &mut Terminal,
+    inline: bool,
 ) -> anyhow::Result<i32> {
     // Stills render a single frame and print it once; `--loop` only applies to
-    // animated inputs, which stay infinite (0) unless told otherwise.
+    // animated inputs. In place defaults to a single pass so the prompt comes
+    // back; full-screen and the live modes stay infinite unless told otherwise.
     let (fps, loops) = match media.kind {
         MediaKind::Still => (0.0, 1),
         // The renderer labels fps with three decimals; a source rate that
         // rounds to zero would produce an invalid `fps=0` ffmpeg filter.
         MediaKind::Animated => (
             args.fps.unwrap_or(media.fps.min(30.0)).max(0.001),
-            args.loops.unwrap_or(0),
+            args.loops.unwrap_or(if inline { 1 } else { 0 }),
         ),
     };
 
     // The native backend cannot suppress fastfetch's own info column, so
     // `--no-fetch` is served by the compat compositor regardless of `--backend`.
-    let choice = if args.no_fetch {
+    // In-place playback is compositor-only too: it draws the cached art beside
+    // a captured info column rather than handing the screen to fastfetch.
+    let choice = if inline || args.no_fetch {
         BackendChoice::Compat
     } else {
         args.backend
@@ -136,9 +143,35 @@ fn run_playback(
     );
     let passthrough = args.fastfetch_passthrough();
 
-    let cols = args
-        .width
-        .unwrap_or_else(|| term::auto_width(term.size().0));
+    // In place, the info column is a launch-time snapshot; measure it before
+    // rendering so the art is narrowed to leave it room instead of having the
+    // composed line wrap (which would break the cursor-up repaint).
+    let mut info = Vec::new();
+    let cols = if inline {
+        let cols = term.size().0;
+        if !args.no_fetch {
+            info = backend::capture_info(backend.binary(), &passthrough)
+                .context("failed to capture the system info column (use --no-fetch to omit it)")?;
+        }
+        let natural = info
+            .iter()
+            .map(|line| ansi::visible_width(line))
+            .max()
+            .unwrap_or(0);
+        let natural = u16::try_from(natural).unwrap_or(u16::MAX);
+        let (art, info_w) = strip::geometry::inline_widths(cols.min(160), natural, args.width);
+        if info_w == 0 {
+            info.clear();
+        } else {
+            for line in &mut info {
+                *line = ansi::clip_visible(line, usize::from(info_w));
+            }
+        }
+        art
+    } else {
+        args.width
+            .unwrap_or_else(|| term::auto_width(term.size().0))
+    };
 
     let render_opts = frames::render_options(args, cols, args.height, None, fps);
 
@@ -160,6 +193,10 @@ fn run_playback(
         loops,
     };
 
-    backend.run(&prepared.dir, &prepared.manifest, &run_opts, term)?;
+    if inline {
+        backend::play_inline(&prepared.dir, &prepared.manifest, &run_opts, &info, term)?;
+    } else {
+        backend.run(&prepared.dir, &prepared.manifest, &run_opts, term)?;
+    }
     Ok(if term.interrupted() { 130 } else { 0 })
 }
