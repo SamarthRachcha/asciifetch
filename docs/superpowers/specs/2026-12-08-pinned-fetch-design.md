@@ -1,7 +1,7 @@
 # Pinned fetch: the art stays above the prompt while the shell keeps working
 
 Date: 2026-12-08
-Status: proposed
+Status: implemented
 Supersedes the playback behaviour of
 [2026-12-08-in-place-default-design.md](2026-12-08-in-place-default-design.md);
 the bottom strip in
