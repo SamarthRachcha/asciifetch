@@ -64,7 +64,7 @@ asciifetch --stop
   -b, --braille           braille renderer
       --renderer <auto|converter|chafa>  frame renderer (default: auto)
       --symbols EXPR      chafa symbol expression; implies chafa (e.g. block, braille, wide, ascii)
-      --pixels            show the media itself as real pixels (kitty graphics via chafa; stills and --full only)
+      --pixels            show the media itself as real pixels (kitty graphics; stills, pinned, and --full)
       --info-interval MS  system-info refresh period (default 1000)
       --fastfetch-args S  extra fastfetch arguments, appended last
       --backend <auto|native|compat>
@@ -300,14 +300,15 @@ ignores sixel; the kitty protocol is the path that renders there).
 
 ```bash
 asciifetch photo.png --pixels           # the photo itself
-asciifetch clip.mp4 --pixels --full     # the video, as pixels
+asciifetch clip.mp4 --pixels            # pinned above your prompt, still usable
+asciifetch clip.mp4 --pixels --full     # blocking full-screen
 ```
 
 Scope notes:
 
-- Stills and `--full` only. Pinned (the default for animations) and
-  `--strip` exit 2: a graphics frame is a pixel-height blob, not text
-  lines, so the pinned/strip compositors don't apply yet.
+- Stills, pinned (the default for animations), and `--full` are
+  supported. `--strip` exits 2: its bottom-region painter is text-line
+  based and has not been adapted for graphics frames yet.
 - The fastfetch info prints *beside* the image when it fits (the usual
   auto-width case), otherwise below it. The native `fastfetch-anim`
   backend can't consume graphics frames, so `--pixels` always uses the

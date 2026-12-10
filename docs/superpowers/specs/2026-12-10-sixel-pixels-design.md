@@ -30,7 +30,7 @@ resolution.
 ## Goals
 
 - `--pixels` renders frames as kitty-graphics PNG transmissions and plays them back as
-  images in still and `--full` modes, in Ghostty.
+  images in still, `--full`, and pinned modes, in Ghostty.
 - The whole frame is shown: aspect preserved, fit into the cell box
   (width from `-W`/terminal like today; height from the same budgets the
   symbol paths use), never distorted, never cropped.
@@ -48,12 +48,11 @@ resolution.
 
 ## Non-goals
 
-- Pinned and `--strip` modes in v1. A pixels frame is a pixel-height blob,
-  not text lines, so the pinned block / live strip compositors (art beside
-  info in cells) do not apply yet. `--pixels` with pinned or strip → exit 2
-  naming the fix (`--full`, or a still). This is a deliberate v1 boundary,
-  revisitable once cursor-after-pixels behaviour is understood (see
-  Left to the builder).
+- Pinned mode is supported (post-v1 amendment): the pin painter replays
+  blobs inside the pinned block (save/restore cursor per frame, DECSTBM
+  region below the block), so the shell prompt stays usable underneath —
+  the default workflow. `--strip` remains exit 2 in v1: its bottom-region
+  painter is text-line based and has not been adapted yet.
 - The kitty graphics protocol and iTerm2 inline images (deferred; chafa
   also emits `kitty` format, so a future renderer variant can reuse the
   chafa dependency).
@@ -134,8 +133,8 @@ second target terminal actually demands it.
   same pattern as today's symbol conflicts. `--renderer chafa` +
   `--pixels` is accepted (redundant, same result). `-g`/`-C` are accepted
   and have no effect on pixels output (documented).
-- `--pixels` with an animated input in pinned or strip mode → exit 2 with
-  the fix (`--full`). Stills need no `--full` (they always print once).
+- `--pixels` with `--strip` → exit 2 with the fix (`--full`, pinned, or
+  a still). Pinned mode plays in the block above the prompt.
   *Builder's call, from review:* animated-vs-still is only known after
   `probe`, so this check lands after probe, beside the existing
   `--no-cache` mode check and before any `--clear-cache` side effects.
@@ -168,7 +167,7 @@ needs the terminal's real pixels:
   mode's max rows, exactly as `max_rows` works today for chafa sizing).
 - ffmpeg scales intermediates to the pixel box preserving aspect, then
   transparent-pads to the *exact* pixel box:
-  `scale={px_w}:{px_h}:force_original_aspect_ratio=decrease,format=rgba,pad={px_w}:{px_h}:(ow-iw)/2:(oh-ih)/2:color=black@0.0`.
+  `scale={px_w}:{px_h}:force_original_aspect_ratio=decrease,format=rgba,pad={px_w}:{px_h}:(ow-iw)/2:0:color=black@0.0`.
   (Spike finding: chafa canvases whole cells and stretches ≤½ row to fit;
   padding the PNG to the exact box makes canvas aspect == image aspect,
   so there is zero distortion.) This replaces today's width-only scale
@@ -191,8 +190,8 @@ the emitted dimensions equal the requested pixel box.
 ### Cache fingerprint and manifest
 
 Base stays `asciifetch-render-v2`; pixels appends
-`renderer=pixels;enc=png3;size={cols}x{rows};px={px_w}x{px_h}`. `manifest.converter`
-stores the pixels encoder tag (`asciifetch-kitty-png-2`),
+`renderer=pixels;enc=png4;size={cols}x{rows};px={px_w}x{px_h}`. `manifest.converter`
+stores the pixels encoder tag (`asciifetch-kitty-png-4`),
 `tool_versions(&Renderer::Pixels)` returns that tag + ffmpeg's version.
 Symbol and
 converter entries are unaffected.
@@ -214,6 +213,15 @@ converter entries are unaffected.
   Ghostty cursor sits below the image, so no CUP-down row math is needed
   in v1. (If a future chafa/terminal stops doing that, the `r=` cell
   count in the first APC chunk is the fallback source of truth.)
+- Pinned mode (post-v1): parent paints frame 0's blob inside the block
+  (`pin_preamble` + `pin_pixels_frame`: save cursor, re-assert region,
+  clear block rows, blob at block top-left, info beside/below, restore),
+  then the detached painter replays blobs the same way per frame;
+  `i=1,p=1` reuse replaces in place. Block height from the header `r=`
+  (beside: max(image, info); below: image + info, capped at the block).
+  The height cap (`pin_cap`) bounds the image rows via `pixels_size`.
+  Frames are top-aligned in the box (pad y=0): vertical centering put
+  landscape video "way below" the top of tall terminals.
 - Keypress/Ctrl-C quit, loop counts, fps pacing, and terminal restore
   reuse the compat loop unchanged.
 
@@ -254,8 +262,8 @@ Resolved during implementation, in this order:
   blobs starting `ESC _G a=T,f=100` with `s`/`v` equal to the requested
   pixel box, exactly one trailing newline, no `\n` inside the APC.
 - CLI (exit codes): `--pixels --chars kanji` → 2; `--pixels -m x` → 2;
-  `--pixels --renderer converter` → 2; `--pixels` on an animated fixture
-  without `--full` → 2. The mode rejection runs after probe, so its test
+  `--pixels --renderer converter` → 2; `--pixels --strip` on an animated fixture
+  → 2 (pinned now plays). The mode rejection runs after probe, so its test
   needs a probeable animated fixture (the repo's `example.mp4` or the pty
   harness's generated GIF) — builder's choice; the flag-conflict tests
   stay hermetic with a nonexistent path as today.
