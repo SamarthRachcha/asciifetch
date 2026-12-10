@@ -402,13 +402,18 @@ pub(crate) fn pixels_block_height(blob: &[u8], info: &[String], term_cols: u16) 
 /// `None` when the image leaves no room (`cols + gap + min-info` must
 /// fit the terminal). Clipping to the remaining columns guarantees a
 /// long fastfetch line can never wrap back over the image.
-fn beside_fits(cols: u32, term_cols: u32) -> bool {
+pub(crate) fn beside_fits(cols: u32, term_cols: u32) -> bool {
     const INFO_GAP: u32 = 2;
     const MIN_INFO: u32 = 8;
     cols > 0 && cols + INFO_GAP + MIN_INFO <= term_cols
 }
 
-fn beside_rows(info: &[String], cols: u32, term_cols: u32, row_start: u16) -> Option<Vec<String>> {
+pub(crate) fn beside_rows(
+    info: &[String],
+    cols: u32,
+    term_cols: u32,
+    row_start: u16,
+) -> Option<Vec<String>> {
     if !beside_fits(cols, term_cols) {
         return None;
     }
