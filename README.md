@@ -26,8 +26,8 @@ full-screen. Stills always print one frame.
 
 Optional: install the patched `fastfetch-anim` for the native backend (see
 [Backends](#backends)). `asciifetch` works without it. Install `chafa` only if
-you want the `--symbols`/`--renderer chafa` path; it is never required for the
-default converter.
+you want the `--symbols`/`--renderer chafa` path or `--pixels`; it is never
+required for the default converter.
 
 ## Install
 
@@ -64,6 +64,7 @@ asciifetch --stop
   -b, --braille           braille renderer
       --renderer <auto|converter|chafa>  frame renderer (default: auto)
       --symbols EXPR      chafa symbol expression; implies chafa (e.g. block, braille, wide, ascii)
+      --pixels            show the media itself as real pixels (kitty graphics via chafa; stills and --full only)
       --info-interval MS  system-info refresh period (default 1000)
       --fastfetch-args S  extra fastfetch arguments, appended last
       --backend <auto|native|compat>
@@ -276,9 +277,10 @@ forces the converter. Chafa replaces the converter for that run, including its
 cache entry, so both can coexist in the cache.
 
 Chafa is an **optional** prerequisite. It is never required for the default
-path; when it is missing, a chafa request exits 1 with an install hint before
-any frame is rendered, and nothing stale is replayed. For AUR packaging, list
-`chafa` in `optdepends`, not `depends`.
+path; when it is missing, a chafa request (`--symbols`, `--renderer chafa`,
+or `--pixels` below) exits 1 with an install hint before any frame is
+rendered, and nothing stale is replayed. For AUR packaging, list `chafa` in
+`optdepends`, not `depends`.
 
 This needs chafa **1.16.0 or newer** (the release that added `--probe`) and was
 tested with **1.18.3**; older releases will be rejected by chafa itself.
@@ -286,6 +288,37 @@ tested with **1.18.3**; older releases will be rejected by chafa itself.
 those belong to the converter; so is `--renderer chafa` with `--chars` or
 `-m/--map`, and `--renderer converter` with `--symbols`. The flags apply on
 every frame path — still, pinned, `--strip`, and `--full`.
+
+## Pixels mode (optional)
+
+`--pixels` shows the media *as itself* — real pixels, the whole frame —
+instead of glyph art, using the kitty graphics protocol (encoded by
+chafa). This was developed and tested in **Ghostty**; kitty and wezterm
+speak the same protocol and should work. Sixel-only terminals are not
+supported (Ghostty itself ignores sixel; the kitty protocol is the path
+that renders there).
+
+```bash
+asciifetch photo.png --pixels           # the photo itself
+asciifetch clip.mp4 --pixels --full     # the video, as pixels
+```
+
+Scope notes:
+
+- Stills and `--full` only. Pinned (the default for animations) and
+  `--strip` exit 2: a graphics frame is a pixel-height blob, not text
+  lines, so the pinned/strip compositors don't apply yet.
+- The fastfetch info prints *below* the image rather than beside it.
+  The native `fastfetch-anim` backend can't consume graphics frames, so
+  `--pixels` always uses the compat backend.
+- Chafa is required for this mode (exit 1 with an install hint when it's
+  missing, before anything renders). `--pixels` conflicts with
+  `--chars`, `-m/--map`, `--symbols`, `-b`, and `--renderer converter`;
+  `-g`/`-C` are accepted but have no effect.
+- Frames are cached like symbol frames, but kitty payloads are raw RGBA
+  — noticeably larger on disk than sixel or text frames.
+- Inside tmux, graphics may need passthrough enabled
+  (`tmux set -g allow-passthrough on`); direct Ghostty works without it.
 
 ## Backends
 
