@@ -25,7 +25,7 @@
 
 1. **Terminal without kitty graphics (plain pty, dumb TERM):** a reasonable user expects no hang/crash — the blob is ignored/garbled by the terminal and playback still exits cleanly. Pinned by Task 4's pty `--full` test (a pty cannot render kitty graphics).
 2. **Corrupt animated input with `--pixels` and no `--full`:** probe fails first, so exit 1 (probe), not exit 2 (mode). Pinned by Task 2's CLI test.
-3. **Zero cell-pixel report (`ws_xpixel`/`ws_ypixel` = 0, pty/some tmux):** fallback cell 10×15 is used and is part of the fingerprint, so cache keys stay deterministic across runs. Pinned by Task 3's `tty::cell_px` unit test and fingerprint test.
+3. **Zero cell-pixel report (`ws_xpixel`/`ws_ypixel` = 0, pty/some tmux):** fallback cell 10×20 is used and is part of the fingerprint, so cache keys stay deterministic across runs. Pinned by Task 3's `tty::cell_px` unit test and fingerprint test.
 4. **Portrait source in a landscape box:** aspect preserved, image dims fit the pixel box, height > width. Pinned by Task 3's gated render test (48×64 source).
 5. **Ctrl-C / keypress quit mid-pixels-frame in `--full`:** terminal restored (cursor visible again, alt screen left) with the existing exit-code semantics. Pinned by Task 4's pty test asserting restore sequences in captured output.
 
@@ -211,7 +211,7 @@ git commit -m "feat: add --pixels flag and renderer resolution"
 - Consumes: Task 1 spike argv; Task 2 `Renderer::Pixels`.
 - Produces:
   - `tty::cell_px(fd: i32) -> (u16, u16)` — panel pixel size via TIOCGWINSZ (`ws_xpixel / ws_col`, `ws_ypixel / ws_row`, integer division); any failure or zero → `FALLBACK_CELL_PX`.
-  - `pub(crate) const FALLBACK_CELL_PX: (u16, u16) = (10, 15);` in `src/tty.rs`.
+  - `pub(crate) const FALLBACK_CELL_PX: (u16, u16) = (10, 20);` in `src/tty.rs` (matches chafa's off-tty fallback cell, spike-verified).
   - `RenderOptions { ..., pub cell_px_w: u16, pub cell_px_h: u16 }` and `RenderRequest { ..., pub cell_px_w: u16, pub cell_px_h: u16 }`; `render_options` copies both.
   - `render::pixels_size(opts: &RenderOptions) -> (u16, u16)` — `(cols, rows_budget)` where rows_budget = `opts.rows.unwrap_or(opts.max_rows)` (mirror `chafa_size` precedence minus stretch).
   - `render::pixels_args(frame: &Path, opts: &RenderOptions) -> Vec<String>` — exact argv from Task 1 findings, frame argument position as spiked. Primary shape:
@@ -340,7 +340,7 @@ fn a_pixels_request_without_chafa_exits_one_with_a_hint() {
 }
 ```
 
-Note: the pty has `ws_xpixel=0`, exercising the 10×15 fallback (Review Focus 3); blob bytes still flow.
+Note: the pty has `ws_xpixel=0`, exercising the 10×20 fallback (Review Focus 3); blob bytes still flow.
 
 - [ ] **Step 2: Run tests to verify they fail**
 

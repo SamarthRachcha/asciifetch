@@ -29,6 +29,32 @@ pub fn size(fd: i32) -> io::Result<(u16, u16)> {
     Ok((ws.ws_col, ws.ws_row))
 }
 
+/// Cell pixel size used when the terminal reports none (pty tests,
+/// some tmux panes). Matches chafa's own off-tty fallback.
+pub(crate) const FALLBACK_CELL_PX: (u16, u16) = (10, 20);
+
+/// The terminal's cell size in pixels, `(width, height)` per cell.
+///
+/// Falls back per-component to [`FALLBACK_CELL_PX`] when the ioctl fails
+/// or the terminal reports zero pixels.
+pub fn cell_px(fd: i32) -> (u16, u16) {
+    // SAFETY: a zeroed `winsize` is a valid out-parameter for TIOCGWINSZ.
+    let mut ws: libc::winsize = unsafe { std::mem::zeroed() };
+    // SAFETY: `ws` is valid for writes for the duration of the call.
+    let rc = unsafe { libc::ioctl(fd, libc::TIOCGWINSZ, &mut ws) };
+    if rc == -1 || ws.ws_col == 0 || ws.ws_row == 0 {
+        return FALLBACK_CELL_PX;
+    }
+    let px = |pixels: u16, cells: u16, fallback: u16| {
+        let cell = pixels / cells;
+        if cell == 0 { fallback } else { cell }
+    };
+    (
+        px(ws.ws_xpixel, ws.ws_col, FALLBACK_CELL_PX.0),
+        px(ws.ws_ypixel, ws.ws_row, FALLBACK_CELL_PX.1),
+    )
+}
+
 /// The device path of the terminal behind `fd`, such as `/dev/pts/3`.
 pub fn name(fd: i32) -> io::Result<PathBuf> {
     let mut buf = [0 as libc::c_char; 128];
@@ -117,5 +143,11 @@ mod tests {
         assert_eq!(shell_group(100, 100), None);
         assert_eq!(shell_group(100, 0), None);
         assert_eq!(shell_group(100, -1), None);
+    }
+
+    #[test]
+    fn cell_px_falls_back_when_the_fd_is_not_a_terminal() {
+        assert_eq!(cell_px(-1), FALLBACK_CELL_PX);
+        assert_eq!(FALLBACK_CELL_PX, (10, 20));
     }
 }

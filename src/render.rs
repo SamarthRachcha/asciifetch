@@ -152,6 +152,8 @@ pub struct RenderOptions {
     pub src_h: u32,
     pub renderer: Renderer,
     pub max_rows: u16,
+    pub cell_px_w: u16,
+    pub cell_px_h: u16,
 }
 
 impl RenderOptions {
@@ -178,7 +180,14 @@ impl RenderOptions {
         let color = self.color && !self.grayscale && !self.braille && self.map.is_none();
         let renderer = match &self.renderer {
             Renderer::Converter => "renderer=converter".to_string(),
-            Renderer::Pixels => "renderer=pixels".to_string(),
+            Renderer::Pixels => {
+                let (cols, rows) = pixels_size(self);
+                format!(
+                    "renderer=pixels;size={cols}x{rows};px={}x{}",
+                    u32::from(cols) * u32::from(self.cell_px_w),
+                    u32::from(rows) * u32::from(self.cell_px_h),
+                )
+            }
             Renderer::Chafa { symbols, color } => {
                 let (width, height, _) = chafa_size(self);
                 let symbols = match symbols {
@@ -247,11 +256,29 @@ pub fn ffmpeg_args(
         input.to_string_lossy().into_owned(),
         "-vf".into(),
     ];
-    match media.kind {
-        MediaKind::Animated => args.push(format!("fps={},scale={width}:-1", fps_label(opts.fps))),
-        MediaKind::Still => {
-            args.push(format!("scale={width}:-1"));
-            args.extend(["-vframes".into(), "1".into()]);
+    if opts.renderer == Renderer::Pixels {
+        let (cols, rows) = pixels_size(opts);
+        let px_w = u32::from(cols) * u32::from(opts.cell_px_w.max(1));
+        let px_h = u32::from(rows) * u32::from(opts.cell_px_h.max(1));
+        let filter = format!(
+            "scale={px_w}:{px_h}:force_original_aspect_ratio=decrease,format=rgba,pad={px_w}:{px_h}:(ow-iw)/2:(oh-ih)/2:color=black@0.0"
+        );
+        match media.kind {
+            MediaKind::Animated => args.push(format!("fps={},{}", fps_label(opts.fps), filter)),
+            MediaKind::Still => {
+                args.push(filter);
+                args.extend(["-vframes".into(), "1".into()]);
+            }
+        }
+    } else {
+        match media.kind {
+            MediaKind::Animated => {
+                args.push(format!("fps={},scale={width}:-1", fps_label(opts.fps)))
+            }
+            MediaKind::Still => {
+                args.push(format!("scale={width}:-1"));
+                args.extend(["-vframes".into(), "1".into()]);
+            }
         }
     }
     // Pin the sequence so frame order and filenames never depend on ffmpeg defaults.
@@ -318,6 +345,50 @@ fn wide_size(opts: &RenderOptions) -> (u16, u16) {
     };
     let clamp = |value: u64| u16::try_from(value.max(1)).unwrap_or(u16::MAX);
     (clamp(width), clamp(height))
+}
+
+/// Cell box for the pixels renderer: `(cols, rows)`.
+///
+/// `rows` is the explicit `-H` when given, else the caller's `max_rows`
+/// budget (terminal rows in `--full`/stills). No stretch: the extracted
+/// PNG is padded to this box's pixel size and chafa fits it exactly.
+pub fn pixels_size(opts: &RenderOptions) -> (u16, u16) {
+    let rows = opts.rows.unwrap_or(opts.max_rows);
+    (opts.cols.max(1), rows.max(1))
+}
+
+/// chafa argv for one still/frame PNG in kitty-graphics (pixels) mode.
+///
+/// The argv is pinned by the spike: chafa canvases whole cells, so the
+/// extracted PNG is transparent-padded to the exact pixel box upstream
+/// (see `ffmpeg_args`) and `--scale max` makes chafa fill the cell view.
+pub fn pixels_args(frame: &Path, opts: &RenderOptions) -> Vec<String> {
+    let (width, height) = pixels_size(opts);
+    vec![
+        frame.to_string_lossy().into_owned(),
+        "-f".into(),
+        "kitty".into(),
+        "-O".into(),
+        "0".into(),
+        "--probe".into(),
+        "off".into(),
+        "--animate".into(),
+        "off".into(),
+        "--relative".into(),
+        "off".into(),
+        "--polite".into(),
+        "on".into(),
+        "--margin-bottom".into(),
+        "0".into(),
+        "--margin-right".into(),
+        "0".into(),
+        "--size".into(),
+        format!("{width}x{height}"),
+        "--view-size".into(),
+        format!("{width}x{height}"),
+        "--scale".into(),
+        "max".into(),
+    ]
 }
 
 /// chafa argv for one PNG frame.
@@ -445,10 +516,17 @@ pub fn render_into(
             let program = opts.renderer.program();
             let args = match opts.renderer {
                 Renderer::Converter => converter_args(png, opts),
-                // Task 3 replaces this placeholder with pixels_args.
-                Renderer::Chafa { .. } | Renderer::Pixels => chafa_args(png, opts),
+                Renderer::Chafa { .. } => chafa_args(png, opts),
+                Renderer::Pixels => pixels_args(png, opts),
             };
-            let output = Command::new(program)
+            let mut command = Command::new(program);
+            if opts.renderer == Renderer::Pixels {
+                // Chafa takes its cell pixel size from a tty on stdin or
+                // stdout (spike-verified identical); stdout is captured
+                // to the frame file, so offer the controlling terminal.
+                command.stdin(tty_stdin());
+            }
+            let output = command
                 .args(&args)
                 .output()
                 .with_context(|| format!("failed to run {program} for {}", png.display()))?;
@@ -506,6 +584,16 @@ pub fn render_into(
         .with_context(|| format!("failed to write {}", manifest_path.display()))?;
 
     Ok(manifest)
+}
+
+/// Standard input backed by the controlling terminal, for chafa's
+/// cell-pixel query in pixels mode. Falls back to null when there is no
+/// controlling terminal (chafa then uses its 10×15 fallback).
+fn tty_stdin() -> std::process::Stdio {
+    match std::fs::File::open("/dev/tty") {
+        Ok(file) => std::process::Stdio::from(file),
+        Err(_) => std::process::Stdio::null(),
+    }
 }
 
 /// PNG paths in `dir`, in unspecified order.
@@ -593,6 +681,8 @@ mod tests {
             src_h: 1080,
             renderer: Renderer::Converter,
             max_rows: 24,
+            cell_px_w: 10,
+            cell_px_h: 15,
         }
     }
 
@@ -929,6 +1019,172 @@ mod tests {
     }
 
     #[test]
+    fn pixels_args_pin_the_spiked_invocation() {
+        let mut o = opts(40);
+        o.max_rows = 24;
+        o.cell_px_w = 10;
+        o.cell_px_h = 15;
+        o.renderer = Renderer::Pixels;
+        let a = pixels_args(Path::new("/f.png"), &o);
+        assert_eq!(
+            a,
+            [
+                "/f.png",
+                "-f",
+                "kitty",
+                "-O",
+                "0",
+                "--probe",
+                "off",
+                "--animate",
+                "off",
+                "--relative",
+                "off",
+                "--polite",
+                "on",
+                "--margin-bottom",
+                "0",
+                "--margin-right",
+                "0",
+                "--size",
+                "40x24",
+                "--view-size",
+                "40x24",
+                "--scale",
+                "max"
+            ]
+        );
+    }
+
+    #[test]
+    fn pixels_ffmpeg_args_use_the_pixel_box() {
+        let mut o = opts(40);
+        o.cell_px_w = 10;
+        o.cell_px_h = 15;
+        o.renderer = Renderer::Pixels;
+        let a = ffmpeg_args(
+            Path::new("/in.mp4"),
+            Path::new("/o/%06d.png"),
+            &animated_info(30.0),
+            &o,
+        );
+        assert!(
+            a.iter().any(|x| x
+                == "fps=30,scale=400:360:force_original_aspect_ratio=decrease,format=rgba,pad=400:360:(ow-iw)/2:(oh-ih)/2:color=black@0.0"),
+            "{a:?}"
+        );
+    }
+
+    #[test]
+    fn pixels_size_is_in_the_fingerprint() {
+        let mut a = opts(40);
+        a.renderer = Renderer::Pixels;
+        a.cell_px_w = 10;
+        a.cell_px_h = 15;
+        let mut b = a.clone();
+        b.cell_px_w = 8;
+        assert_ne!(a.fingerprint(), b.fingerprint());
+        assert!(
+            a.fingerprint().contains("renderer=pixels"),
+            "{}",
+            a.fingerprint()
+        );
+        assert_ne!(a.fingerprint(), opts(40).fingerprint());
+    }
+
+    fn kitty_dims(bytes: &[u8]) -> (u32, u32) {
+        let find_num = |tag: &[u8]| -> u32 {
+            let at = bytes
+                .windows(tag.len())
+                .position(|w| w == tag)
+                .unwrap_or_else(|| panic!("{tag:?} missing"));
+            let mut value = 0u32;
+            let mut i = at + tag.len();
+            while i < bytes.len() && bytes[i].is_ascii_digit() {
+                value = value * 10 + u32::from(bytes[i] - b'0');
+                i += 1;
+            }
+            value
+        };
+        (find_num(b",s="), find_num(b",v="))
+    }
+
+    fn pixels_render_opts(cols: u16, max_rows: u16) -> RenderOptions {
+        use std::os::unix::io::AsRawFd;
+        let (cell_px_w, cell_px_h) = std::fs::File::open("/dev/tty")
+            .map(|f| crate::tty::cell_px(f.as_raw_fd()))
+            .unwrap_or(crate::tty::FALLBACK_CELL_PX);
+        let mut o = opts(cols);
+        o.max_rows = max_rows;
+        o.cell_px_w = cell_px_w;
+        o.cell_px_h = cell_px_h;
+        o.color = false;
+        o.renderer = Renderer::Pixels;
+        o
+    }
+
+    fn render_one_pixels_frame(src_w: u32, src_h: u32) -> (Vec<u8>, u32, u32) {
+        if crate::backend::which("chafa").is_none() {
+            eprintln!("skipping pixels render test: chafa is not on PATH");
+            return (Vec::new(), 0, 0);
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let png = dir.path().join("s.png");
+        let size = format!("{src_w}x{src_h}");
+        let status = Command::new("ffmpeg")
+            .args([
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                &format!("testsrc=size={size}"),
+                "-vframes",
+                "1",
+                "-y",
+            ])
+            .arg(&png)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let staging = dir.path().join("out");
+        std::fs::create_dir_all(&staging).unwrap();
+        let options = pixels_render_opts(20, 10);
+        let (box_w, box_h) = (
+            20 * u32::from(options.cell_px_w),
+            10 * u32::from(options.cell_px_h),
+        );
+        render_into(&png, &still_info(), &options, &staging).unwrap();
+        (
+            fs::read(staging.join("frames/000001.ansi")).unwrap(),
+            box_w,
+            box_h,
+        )
+    }
+
+    #[test]
+    fn pixels_renders_a_kitty_blob_at_the_pixel_box() {
+        let (bytes, box_w, box_h) = render_one_pixels_frame(64, 48);
+        if bytes.is_empty() {
+            return;
+        }
+        assert!(bytes.starts_with(b"\x1b_Ga=T"), "bad intro");
+        assert_eq!(kitty_dims(&bytes), (box_w, box_h));
+        assert_eq!(bytes.iter().filter(|b| **b == b'\n').count(), 1);
+        assert_eq!(bytes.last(), Some(&b'\n'));
+    }
+
+    #[test]
+    fn pixels_portrait_source_fills_the_box_without_distortion() {
+        let (bytes, box_w, box_h) = render_one_pixels_frame(48, 64);
+        if bytes.is_empty() {
+            return;
+        }
+        assert!(bytes.starts_with(b"\x1b_Ga=T"), "bad intro");
+        assert_eq!(kitty_dims(&bytes), (box_w, box_h));
+    }
+
+    #[test]
     fn tool_versions_are_non_empty() {
         let (converter, ffmpeg) = tool_versions(&Renderer::Converter).unwrap();
         assert!(!converter.is_empty(), "converter version was empty");
@@ -1227,6 +1483,8 @@ mod tests {
             src_h: 1080,
             renderer: Renderer::Converter,
             max_rows: 24,
+            cell_px_w: 10,
+            cell_px_h: 15,
         };
         let staging = tempfile::tempdir().unwrap();
         render_into(&input, &media, &options, staging.path()).unwrap();

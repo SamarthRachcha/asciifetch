@@ -31,6 +31,8 @@ pub struct RenderRequest<'a> {
     pub ramp: Option<&'a Ramp>,
     pub renderer: &'a render::Renderer,
     pub max_rows: u16,
+    pub cell_px_w: u16,
+    pub cell_px_h: u16,
 }
 
 /// The single place the art-mode precedence lives: colour only applies when no
@@ -49,6 +51,8 @@ pub fn render_options(args: &cli::Args, req: RenderRequest<'_>) -> RenderOptions
         src_h: req.media.height,
         renderer: req.renderer.clone(),
         max_rows: req.max_rows,
+        cell_px_w: req.cell_px_w,
+        cell_px_h: req.cell_px_h,
     }
 }
 
@@ -157,6 +161,8 @@ mod tests {
             ramp,
             renderer: &CONVERTER,
             max_rows: 24,
+            cell_px_w: 10,
+            cell_px_h: 15,
         }
     }
 
@@ -214,6 +220,8 @@ mod tests {
                 ramp: None,
                 renderer: &CONVERTER,
                 max_rows: 24,
+                cell_px_w: 10,
+                cell_px_h: 15,
             },
         );
         assert_eq!(sized.rows, Some(10));

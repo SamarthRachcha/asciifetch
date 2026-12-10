@@ -106,6 +106,7 @@ pub fn run(
     };
 
     let fps = args.fps.unwrap_or(media.fps.min(30.0)).max(0.001);
+    let (cell_px_w, cell_px_h) = tty::cell_px(1);
     let opts = frames::render_options(
         args,
         frames::RenderRequest {
@@ -117,6 +118,8 @@ pub fn run(
             ramp,
             renderer,
             max_rows: strip,
+            cell_px_w,
+            cell_px_h,
         },
     );
     let prepared = frames::prepare(input, media, &opts, args.no_cache, args.cache_max_size)?;

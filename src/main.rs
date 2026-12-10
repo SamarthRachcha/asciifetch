@@ -187,6 +187,7 @@ fn run_playback(
         .width
         .unwrap_or_else(|| term::auto_width(term.size().0));
 
+    let (cell_px_w, cell_px_h) = tty::cell_px(1);
     let render_opts = frames::render_options(
         args,
         frames::RenderRequest {
@@ -198,6 +199,8 @@ fn run_playback(
             ramp,
             renderer,
             max_rows: term.size().1,
+            cell_px_w,
+            cell_px_h,
         },
     );
 

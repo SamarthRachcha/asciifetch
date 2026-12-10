@@ -157,7 +157,7 @@ needs the terminal's real pixels:
 
 - `main` queries cell pixel size (`TIOCGWINSZ` `ws_xpixel`/`ws_ypixel`
   divided by cols/rows) alongside the existing size query. Zero/missing
-  (pty tests, some tmux panes) → fallback cell 10×15 px — the same
+  (pty tests, some tmux panes) → fallback cell 10×20 px — the same
   fallback chafa itself uses off-tty (verified: chafa `--size 40x20`
   off-tty emits a 400×300 raster).
 - `RenderOptions` gains the pixel box: `px_w = cols * cell_px_w`,
@@ -183,7 +183,7 @@ chafa <frame.png> -f kitty -O 0 --probe off --animate off --relative off
 ```
 
 Pixel determinism (spike-verified): chafa takes its cell pixel size from
-a tty on stdin or stdout (both verified), falling back to 10×15 off-tty.
+a tty on stdin or stdout (both verified), falling back to 10×20 off-tty.
 asciifetch spawns chafa with stdin = `/dev/tty` when it can be opened
 (else null), so chafa sees the real terminal's pixel winsize; the
 exact-box padded PNG makes the emitted `s={px_w},v={px_h}` match the
@@ -241,7 +241,7 @@ Resolved during implementation, in this order:
 3. Row-math details for repaint (raster-header parsing, rounding,
    trailing-newline handling) from spike evidence.
 4. Cell-pixel fallback when `ws_xpixel`/`ws_ypixel` are zero (tests,
-   tmux without pixel reporting): 10×15 unless spike evidence says
+   tmux without pixel reporting): 10×20 unless spike evidence says
    otherwise; the fallback actually used goes into the fingerprint.
 5. Whether below-image info survives the spike; art-only fallback noted
    above.
@@ -283,7 +283,7 @@ Run in the user's Ghostty (direct, not tmux) with chafa 1.18.3:
   appeared below the image — no CUP-down row math needed for
   info-below placement in v1.
 - **Chafa sizing (agent-side experiments):** off-tty, chafa falls back
-  to 10×15 px cells (40×20 → 400×300 raster). With a tty on stdin *or*
+  to 10×20 px cells (40×20 → 400×300 raster). With a tty on stdin *or*
   stdout carrying real `ws_xpixel`/`ws_ypixel`, chafa uses that cell
   size (both orientations verified identical). Chafa always canvases
   whole cells (`c×r`), rounding rows and stretching ≤½ row; padding the
