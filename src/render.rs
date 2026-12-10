@@ -1,8 +1,9 @@
-//! Render a media file into ANSI frames using ffmpeg and `ascii-image-converter`.
+//! Render a media file into ANSI frames using ffmpeg and a frame renderer
+//! (`ascii-image-converter` by default, or chafa).
 //!
 //! ffmpeg decodes the input, resamples it to the requested frame rate, and
 //! writes PNG intermediates scaled to [`PIXELS_PER_CELL`] pixels per character
-//! cell. Each PNG is then converted by `ascii-image-converter` and saved as
+//! cell. Each PNG is then converted by the active renderer and saved as
 //! `frames/%06d.ansi`; the intermediates never survive a successful render.
 
 use crate::cache;
@@ -27,6 +28,98 @@ const PNG_DIR: &str = "png";
 const FRAMES_DIR: &str = "frames";
 const MANIFEST_FILE: &str = "manifest.json";
 
+/// Install hint for a chafa request when the binary is missing.
+///
+/// Shared by the early `main::run` preflight and the mid-run version lookup so
+/// the two failure paths cannot drift.
+pub const CHAFA_HINT: &str =
+    "chafa is required for --symbols/--renderer chafa (install chafa, or drop the flag)";
+
+/// Which frame renderer the user asked for on the command line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum RendererChoice {
+    Auto,
+    Converter,
+    Chafa,
+}
+
+/// The renderer that actually runs for this invocation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Renderer {
+    Converter,
+    Chafa {
+        symbols: Option<String>,
+        color: bool,
+    },
+}
+
+impl Renderer {
+    /// The executable that turns PNG frames into ANSI.
+    pub fn program(&self) -> &'static str {
+        match self {
+            Renderer::Converter => "ascii-image-converter",
+            Renderer::Chafa { .. } => "chafa",
+        }
+    }
+
+    /// Arguments that make the program print its version banner.
+    pub fn version_args(&self) -> &'static [&'static str] {
+        match self {
+            Renderer::Converter => &["--version"],
+            Renderer::Chafa { .. } => &["--version"],
+        }
+    }
+}
+
+/// Pick the renderer and reject flag combinations that cannot work.
+///
+/// Every renderer conflict is decided here so `main::run` only prints the
+/// message and exits 2. A ramp is a converter-only concept; chafa takes its own
+/// `--symbols` expression instead.
+pub fn resolve_renderer(
+    choice: RendererChoice,
+    symbols: Option<&str>,
+    has_ramp: bool,
+    braille: bool,
+    grayscale: bool,
+) -> Result<Renderer, String> {
+    let wants_chafa = matches!(choice, RendererChoice::Chafa)
+        || (matches!(choice, RendererChoice::Auto) && symbols.is_some());
+    if has_ramp && wants_chafa {
+        return Err(
+            "--renderer chafa cannot be combined with --chars/--map; use --symbols, or drop --renderer chafa"
+                .to_string(),
+        );
+    }
+    match choice {
+        RendererChoice::Auto => match symbols {
+            Some(symbols) => Ok(Renderer::Chafa {
+                symbols: Some(symbols.to_owned()),
+                color: !grayscale,
+            }),
+            None => Ok(Renderer::Converter),
+        },
+        RendererChoice::Converter => {
+            if symbols.is_some() {
+                Err(
+                    "--symbols needs the chafa renderer; drop --renderer converter or use --renderer chafa"
+                        .to_string(),
+                )
+            } else {
+                Ok(Renderer::Converter)
+            }
+        }
+        RendererChoice::Chafa => Ok(Renderer::Chafa {
+            symbols: if braille {
+                Some("braille".to_string())
+            } else {
+                symbols.map(str::to_owned)
+            },
+            color: !grayscale && !braille,
+        }),
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct RenderOptions {
     pub cols: u16,
@@ -39,6 +132,8 @@ pub struct RenderOptions {
     pub map: Option<Ramp>,
     pub src_w: u32,
     pub src_h: u32,
+    pub renderer: Renderer,
+    pub max_rows: u16,
 }
 
 impl RenderOptions {
@@ -63,8 +158,22 @@ impl RenderOptions {
         // Precedence means `color` only changes the bytes when no other art
         // mode is set, so `-C -g` and `-g` must share a cache entry.
         let color = self.color && !self.grayscale && !self.braille && self.map.is_none();
+        let renderer = match &self.renderer {
+            Renderer::Converter => "renderer=converter".to_string(),
+            Renderer::Chafa { symbols, color } => {
+                let (width, height, _) = chafa_size(self);
+                let symbols = match symbols {
+                    Some(expr) => format!("{}:{expr}", expr.len()),
+                    None => "-".to_string(),
+                };
+                format!(
+                    "renderer=chafa;symbols={symbols};colour={};size={width}x{height}",
+                    if *color { "full" } else { "none" }
+                )
+            }
+        };
         format!(
-            "asciifetch-render-v2;cols={};rows={};cap={};fps={};color={};grayscale={};braille={};map={}",
+            "asciifetch-render-v2;cols={};rows={};cap={};fps={};color={};grayscale={};braille={};map={};{renderer}",
             self.cols,
             rows,
             cap,
@@ -192,6 +301,67 @@ fn wide_size(opts: &RenderOptions) -> (u16, u16) {
     (clamp(width), clamp(height))
 }
 
+/// chafa argv for one PNG frame.
+///
+/// The frame path comes first because that is the verified invocation shape;
+/// every other flag pins the output so frames are deterministic and sized to
+/// the terminal region. `--stretch` is used only when the caller asked for an
+/// exact row count.
+pub fn chafa_args(frame: &Path, opts: &RenderOptions) -> Vec<String> {
+    let (width, height, stretch) = chafa_size(opts);
+    let mut args = vec![
+        frame.to_string_lossy().into_owned(),
+        "-f".into(),
+        "symbols".into(),
+        "-O".into(),
+        "0".into(),
+        "--probe".into(),
+        "off".into(),
+        "--animate".into(),
+        "off".into(),
+        "--relative".into(),
+        "off".into(),
+        "--polite".into(),
+        "on".into(),
+        "--margin-bottom".into(),
+        "0".into(),
+        "--margin-right".into(),
+        "0".into(),
+        "--size".into(),
+        format!("{width}x{height}"),
+        "--view-size".into(),
+        format!("{width}x{height}"),
+    ];
+    if stretch {
+        args.push("--stretch".into());
+    }
+    if let Renderer::Chafa {
+        symbols: Some(symbols),
+        ..
+    } = &opts.renderer
+    {
+        args.extend(["--symbols".into(), symbols.clone()]);
+    }
+    match &opts.renderer {
+        Renderer::Chafa { color: true, .. } => {
+            args.extend(["-c".into(), "full".into(), "--fg-only".into()]);
+        }
+        _ => args.extend(["-c".into(), "none".into()]),
+    }
+    args
+}
+
+/// Cell size for chafa, plus whether exact rows require `--stretch`.
+pub fn chafa_size(opts: &RenderOptions) -> (u16, u16, bool) {
+    if let Some(rows) = opts.rows {
+        (opts.cols.max(1), rows.max(1), true)
+    } else if let Some(cap) = opts.height_cap {
+        (opts.cols.max(1), cap.max(1), false)
+    } else {
+        (opts.cols.max(1), opts.max_rows.max(1), false)
+    }
+}
+
 /// Render `input` into `staging` and describe the result.
 ///
 /// On success `staging` contains only `frames/*.ansi` and `manifest.json`. On
@@ -253,22 +423,26 @@ pub fn render_into(
         .enumerate()
         .map(|(index, png)| {
             let out = frames_dir.join(format!("{:06}.ansi", index + 1));
-            let args = converter_args(png, opts);
-            let output = Command::new("ascii-image-converter")
+            let program = opts.renderer.program();
+            let args = match opts.renderer {
+                Renderer::Converter => converter_args(png, opts),
+                Renderer::Chafa { .. } => chafa_args(png, opts),
+            };
+            let output = Command::new(program)
                 .args(&args)
                 .output()
-                .with_context(|| {
-                    format!("failed to run ascii-image-converter for {}", png.display())
-                })?;
+                .with_context(|| format!("failed to run {program} for {}", png.display()))?;
             if !output.status.success() {
                 bail!(
-                    "ascii-image-converter failed for {}: {}",
+                    "{program} failed for {}: {}",
                     png.display(),
                     String::from_utf8_lossy(&output.stderr).trim()
                 );
             }
             let written = match active_ramp(opts) {
-                Some(ramp) if !ramp.is_ascii() => fs::write(&out, ramp.substitute(&output.stdout)),
+                Some(ramp) if !ramp.is_ascii() && opts.renderer == Renderer::Converter => {
+                    fs::write(&out, ramp.substitute(&output.stdout))
+                }
                 _ => fs::write(&out, &output.stdout),
             };
             written.with_context(|| format!("failed to write {}", out.display()))?;
@@ -298,7 +472,7 @@ pub fn render_into(
         cols: opts.cols,
         rows: opts.height_cap.or(opts.rows).unwrap_or(0),
         source: input.to_string_lossy().into_owned(),
-        converter: tool_version("ascii-image-converter", &["--version"])?,
+        converter: tool_version(opts.renderer.program(), opts.renderer.version_args())?,
         ffmpeg: tool_version("ffmpeg", &["-version"])?,
         last_used_unix: SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -340,12 +514,20 @@ fn cleanup_pngs(dir: &Path) -> std::io::Result<()> {
 /// Versions of the tools whose output the cache depends on.
 ///
 /// Part of the cache key: upgrading either tool must invalidate frames rendered
-/// by the old one.
-pub(crate) fn tool_versions() -> Result<(String, String)> {
-    Ok((
-        tool_version("ascii-image-converter", &["--version"])?,
-        tool_version("ffmpeg", &["-version"])?,
-    ))
+/// by the old one. A missing chafa gets an install hint rather than a bare
+/// spawn error.
+pub(crate) fn tool_versions(renderer: &Renderer) -> Result<(String, String)> {
+    let version = tool_version(renderer.program(), renderer.version_args())
+        .with_context(|| renderer_hint(renderer))?;
+    Ok((version, tool_version("ffmpeg", &["-version"])?))
+}
+
+/// Install hint for a renderer that could not be started.
+fn renderer_hint(renderer: &Renderer) -> String {
+    match renderer {
+        Renderer::Chafa { .. } => CHAFA_HINT.to_string(),
+        Renderer::Converter => "ascii-image-converter is required for rendering".to_string(),
+    }
 }
 
 /// First line of a tool's version banner, trimmed.
@@ -389,6 +571,8 @@ mod tests {
             map: None,
             src_w: 2560,
             src_h: 1080,
+            renderer: Renderer::Converter,
+            max_rows: 24,
         }
     }
 
@@ -726,9 +910,233 @@ mod tests {
 
     #[test]
     fn tool_versions_are_non_empty() {
-        let (converter, ffmpeg) = tool_versions().unwrap();
+        let (converter, ffmpeg) = tool_versions(&Renderer::Converter).unwrap();
         assert!(!converter.is_empty(), "converter version was empty");
         assert!(!ffmpeg.is_empty(), "ffmpeg version was empty");
+    }
+
+    #[test]
+    fn tool_versions_report_the_active_renderer() {
+        let (converter, ffmpeg) = tool_versions(&Renderer::Converter).unwrap();
+        assert!(!converter.is_empty() && !ffmpeg.is_empty());
+        if crate::backend::which("chafa").is_none() {
+            return;
+        }
+        let (chafa, ffmpeg) = tool_versions(&Renderer::Chafa {
+            symbols: Some("block".into()),
+            color: false,
+        })
+        .unwrap();
+        assert!(chafa.to_lowercase().contains("chafa"), "{chafa}");
+        assert!(!ffmpeg.is_empty());
+    }
+
+    #[test]
+    fn renderer_resolution_follows_the_flags() {
+        assert_eq!(
+            resolve_renderer(RendererChoice::Auto, None, false, false, false).unwrap(),
+            Renderer::Converter
+        );
+        assert_eq!(
+            resolve_renderer(RendererChoice::Auto, Some("block"), false, false, false).unwrap(),
+            Renderer::Chafa {
+                symbols: Some("block".into()),
+                color: true
+            }
+        );
+        assert_eq!(
+            resolve_renderer(RendererChoice::Chafa, None, false, false, false).unwrap(),
+            Renderer::Chafa {
+                symbols: None,
+                color: true
+            }
+        );
+        assert_eq!(
+            resolve_renderer(RendererChoice::Chafa, None, false, true, false).unwrap(),
+            Renderer::Chafa {
+                symbols: Some("braille".into()),
+                color: false
+            }
+        );
+        assert_eq!(
+            resolve_renderer(RendererChoice::Chafa, None, false, false, true).unwrap(),
+            Renderer::Chafa {
+                symbols: None,
+                color: false
+            }
+        );
+        assert_eq!(
+            resolve_renderer(RendererChoice::Converter, None, false, false, false).unwrap(),
+            Renderer::Converter
+        );
+    }
+
+    #[test]
+    fn renderer_resolution_rejects_ramp_and_converter_conflicts() {
+        let ramp = resolve_renderer(RendererChoice::Chafa, None, true, false, false).unwrap_err();
+        assert!(ramp.contains("--chars"), "{ramp}");
+        assert!(ramp.contains("--symbols"), "{ramp}");
+
+        let converter = resolve_renderer(
+            RendererChoice::Converter,
+            Some("block"),
+            false,
+            false,
+            false,
+        )
+        .unwrap_err();
+        assert!(converter.contains("--renderer"), "{converter}");
+
+        let auto =
+            resolve_renderer(RendererChoice::Auto, Some("block"), true, false, false).unwrap_err();
+        assert!(auto.contains("--chars"), "{auto}");
+    }
+
+    #[test]
+    fn chafa_args_pin_size_symbols_and_politeness() {
+        let mut o = opts(40);
+        o.renderer = Renderer::Chafa {
+            symbols: Some("block".into()),
+            color: true,
+        };
+        let a = chafa_args(Path::new("/f.png"), &o);
+        assert_eq!(a[0], "/f.png");
+        for pair in [
+            ["-f", "symbols"],
+            ["-O", "0"],
+            ["--probe", "off"],
+            ["--animate", "off"],
+            ["--relative", "off"],
+            ["--polite", "on"],
+            ["--margin-bottom", "0"],
+            ["--margin-right", "0"],
+            ["--size", "40x24"],
+            ["--view-size", "40x24"],
+            ["--symbols", "block"],
+            ["-c", "full"],
+        ] {
+            assert!(
+                a.windows(2).any(|w| w[0] == pair[0] && w[1] == pair[1]),
+                "missing {} {} in {a:?}",
+                pair[0],
+                pair[1]
+            );
+        }
+        assert!(a.contains(&"--fg-only".to_string()));
+        assert!(!a.contains(&"--stretch".to_string()));
+
+        o.rows = Some(6);
+        let a = chafa_args(Path::new("/f.png"), &o);
+        assert!(a.windows(2).any(|w| w[0] == "--size" && w[1] == "40x6"));
+        assert!(a.contains(&"--stretch".to_string()));
+
+        o.rows = None;
+        o.height_cap = Some(6);
+        let a = chafa_args(Path::new("/f.png"), &o);
+        assert!(a.windows(2).any(|w| w[0] == "--size" && w[1] == "40x6"));
+        assert!(!a.contains(&"--stretch".to_string()));
+
+        o.height_cap = None;
+        o.renderer = Renderer::Chafa {
+            symbols: None,
+            color: false,
+        };
+        let a = chafa_args(Path::new("/f.png"), &o);
+        assert!(a.windows(2).any(|w| w[0] == "-c" && w[1] == "none"));
+        assert!(!a.contains(&"--fg-only".to_string()));
+        assert!(!a.contains(&"--symbols".to_string()));
+
+        o.renderer = Renderer::Chafa {
+            symbols: None,
+            color: true,
+        };
+        let a = chafa_args(Path::new("/f.png"), &o);
+        assert!(a.windows(2).any(|w| w[0] == "-c" && w[1] == "full"));
+        assert!(a.contains(&"--fg-only".to_string()));
+        assert!(!a.contains(&"--symbols".to_string()));
+    }
+
+    #[test]
+    fn chafa_size_is_part_of_the_fingerprint() {
+        let mut base = opts(40);
+        base.renderer = Renderer::Chafa {
+            symbols: Some("block".into()),
+            color: true,
+        };
+        let mut shorter = base.clone();
+        shorter.max_rows = 12;
+        assert_ne!(base.fingerprint(), shorter.fingerprint());
+
+        assert_ne!(opts(40).fingerprint(), base.fingerprint());
+
+        let mut braille = base.clone();
+        braille.renderer = Renderer::Chafa {
+            symbols: Some("braille".into()),
+            color: true,
+        };
+        assert_ne!(base.fingerprint(), braille.fingerprint());
+
+        let mut mono = base.clone();
+        mono.renderer = Renderer::Chafa {
+            symbols: Some("block".into()),
+            color: false,
+        };
+        assert_ne!(base.fingerprint(), mono.fingerprint());
+    }
+
+    #[test]
+    fn chafa_renders_frames_within_the_requested_width() {
+        if crate::backend::which("chafa").is_none() {
+            eprintln!("skipping chafa render test: chafa is not on PATH");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let png = dir.path().join("s.png");
+        let status = Command::new("ffmpeg")
+            .args([
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc=size=64x48",
+                "-vframes",
+                "1",
+                "-y",
+            ])
+            .arg(&png)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let staging = dir.path().join("out");
+        std::fs::create_dir_all(&staging).unwrap();
+
+        let mut options = opts(20);
+        options.src_w = 64;
+        options.src_h = 48;
+        options.max_rows = 10;
+        options.color = false;
+        options.renderer = Renderer::Chafa {
+            symbols: Some("block".into()),
+            color: false,
+        };
+        render_into(&png, &still_info(), &options, &staging).unwrap();
+
+        let text = fs::read_to_string(staging.join("frames/000001.ansi")).unwrap();
+        let lines = crate::frames::split_lines(&text);
+        assert!(!lines.is_empty());
+        for line in &lines {
+            assert!(!line.is_empty(), "empty chafa line");
+            assert!(
+                crate::ansi::visible_width(line) <= 20,
+                "line wider than 20: {line:?}"
+            );
+        }
+        assert!(
+            lines.len() <= 10,
+            "chafa emitted {} rows, cap is 10",
+            lines.len()
+        );
     }
 
     #[test]
@@ -736,7 +1144,7 @@ mod tests {
         // The snapshot pins the renderer's exact ANSI output. A different
         // `ascii-image-converter` may legitimately shift colours or spacing,
         // so the test only runs against the pinned version.
-        let (converter, _) = tool_versions().unwrap();
+        let (converter, _) = tool_versions(&Renderer::Converter).unwrap();
         if !converter.contains("1.13.1") {
             eprintln!("skipping golden frame test: ascii-image-converter is {converter}");
             return;
@@ -761,6 +1169,8 @@ mod tests {
             map: None,
             src_w: 2560,
             src_h: 1080,
+            renderer: Renderer::Converter,
+            max_rows: 24,
         };
         let staging = tempfile::tempdir().unwrap();
         render_into(&input, &media, &options, staging.path()).unwrap();

@@ -25,7 +25,9 @@ full-screen. Stills always print one frame.
 - A truecolor terminal
 
 Optional: install the patched `fastfetch-anim` for the native backend (see
-[Backends](#backends)). `asciifetch` works without it.
+[Backends](#backends)). `asciifetch` works without it. Install `chafa` only if
+you want the `--symbols`/`--renderer chafa` path; it is never required for the
+default converter.
 
 ## Install
 
@@ -60,6 +62,8 @@ asciifetch --stop
   -m, --map STR           custom character ramp (any Unicode glyphs)
       --chars SET         named glyph ramp: ascii, blocks, kana, kanji, emoji, or a config name
   -b, --braille           braille renderer
+      --renderer <auto|converter|chafa>  frame renderer (default: auto)
+      --symbols EXPR      chafa symbol expression; implies chafa (e.g. block, braille, wide, ascii)
       --info-interval MS  system-info refresh period (default 1000)
       --fastfetch-args S  extra fastfetch arguments, appended last
       --backend <auto|native|compat>
@@ -93,6 +97,8 @@ asciifetch photo.png -b                # braille
 asciifetch clip.mp4 --chars kanji      # wide glyphs, same columns and aspect
 asciifetch photo.png --chars emoji     # still, emoji ramp
 asciifetch clip.mp4 -m " .:;+=xX$&"    # any literal Unicode ramp
+asciifetch clip.mp4 --symbols block    # chafa, block glyphs (colour)
+asciifetch clip.mp4 --renderer chafa --symbols wide --grayscale
 asciifetch --stop                      # stop the pinned fetch or strip on this terminal
 ```
 
@@ -172,8 +178,9 @@ which become the ideographic space so the whole ramp is wide. Double-cell ramps
 are rendered at half the rune count, so the art keeps the requested column count
 and its aspect instead of doubling in width.
 
-`--chars` conflicts with `-m/--map` (use one) and with `--braille`. The legacy
-`-m` + `-b` pair is still accepted: braille wins, exactly as before.
+`--chars` conflicts with `-m/--map` (use one), with `--braille`, and with
+`--symbols`. The legacy `-m` + `-b` pair is still accepted: braille wins, exactly
+as before.
 
 ### Named ramps in the config file
 
@@ -250,6 +257,36 @@ emoji rendering: some draw them monochrome, some colour, and some make them
 three cells wide and wrap. If a terminal wraps the `emoji` preset, use `kanji`
 or `blocks` there.
 
+## chafa renderer (optional)
+
+`chafa` can replace `ascii-image-converter` for a run. It has richer geometric
+symbol sets and per-glyph colour:
+
+```bash
+asciifetch clip.mp4 --symbols block     # chafa block glyphs (implies chafa)
+asciifetch clip.mp4 --symbols wide      # chafa's wide symbol class
+asciifetch clip.mp4 --renderer chafa --symbols braille --grayscale
+asciifetch clip.mp4 --renderer chafa -g  # chafa's default symbols, monochrome
+```
+
+`--symbols EXPR` is passed to chafa verbatim (it is not parsed or validated) and
+implies `--renderer chafa`. `--renderer auto` (the default) picks chafa exactly
+when `--symbols` is present, and the converter otherwise. `--renderer converter`
+forces the converter. Chafa replaces the converter for that run, including its
+cache entry, so both can coexist in the cache.
+
+Chafa is an **optional** prerequisite. It is never required for the default
+path; when it is missing, a chafa request exits 1 with an install hint before
+any frame is rendered, and nothing stale is replayed. For AUR packaging, list
+`chafa` in `optdepends`, not `depends`.
+
+This needs chafa **1.16.0 or newer** (the release that added `--probe`) and was
+tested with **1.18.3**; older releases will be rejected by chafa itself.
+`--symbols` is incompatible with `--chars`, `-m/--map`, and `--braille`, because
+those belong to the converter; so is `--renderer chafa` with `--chars` or
+`-m/--map`, and `--renderer converter` with `--symbols`. The flags apply on
+every frame path — still, pinned, `--strip`, and `--full`.
+
 ## Backends
 
 `asciifetch` can play frames two ways:
@@ -293,8 +330,8 @@ deleted out from under a running strip (on this terminal or another).
 | Code | Meaning |
 |------|---------|
 | 0    | finished, the play ended, the strip or pinned fetch started, or the user pressed a key / Ctrl-C |
-| 1    | error (missing input, probe/render failure, fastfetch failure) |
-| 2    | usage error (bad flags, unknown ramp name, invalid ramp or config, `--no-cache` without `--full`) |
+| 1    | error (missing input, missing chafa for a chafa request, probe/render failure, fastfetch failure) |
+| 2    | usage error (bad flags, unknown ramp name, invalid ramp or config, renderer/symbol conflict, `--no-cache` without `--full`) |
 | 130  | terminated by a real `SIGINT` or `SIGTERM` |
 
 A terminal `Ctrl-C` is a normal keypress in raw mode and exits 0; a signal sent

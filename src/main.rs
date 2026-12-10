@@ -83,6 +83,25 @@ fn run(mut args: cli::Args) -> anyhow::Result<i32> {
             return Ok(2);
         }
     };
+    // Choose the renderer in one place, then fail before probing, cache lookup,
+    // or painting when chafa is missing: never replay or half-paint.
+    let renderer = match render::resolve_renderer(
+        args.renderer,
+        args.symbols.as_deref(),
+        ramp.is_some(),
+        args.braille,
+        args.grayscale,
+    ) {
+        Ok(renderer) => renderer,
+        Err(message) => {
+            eprintln!("asciifetch: {message}");
+            return Ok(2);
+        }
+    };
+    if matches!(renderer, render::Renderer::Chafa { .. }) && backend::which("chafa").is_none() {
+        eprintln!("asciifetch: {}", render::CHAFA_HINT);
+        return Ok(1);
+    }
     // Probe before touching the terminal so a corrupt input fails cleanly and
     // does not depend on stdout being a tty.
     let media = probe::probe(&input)?;
@@ -104,17 +123,17 @@ fn run(mut args: cli::Args) -> anyhow::Result<i32> {
         cache::clear()?;
     }
     if pinned {
-        strip::pin::run(&args, &input, &media, ramp.as_ref())?;
+        strip::pin::run(&args, &input, &media, ramp.as_ref(), &renderer)?;
         return Ok(0);
     }
     if strip_mode {
-        strip::run(&args, &input, &media, ramp.as_ref())?;
+        strip::run(&args, &input, &media, ramp.as_ref(), &renderer)?;
         return Ok(0);
     }
 
     let mut term = Terminal::enter()?;
     // Stills and `--full` keep the existing full-screen compositor.
-    let code = run_playback(&args, &media, &mut term, ramp.as_ref())?;
+    let code = run_playback(&args, &media, &mut term, ramp.as_ref(), &renderer)?;
     // Restore cursor/mode before the process exits (never exit while alive).
     drop(term);
     Ok(code)
@@ -125,6 +144,7 @@ fn run_playback(
     media: &probe::MediaInfo,
     term: &mut Terminal,
     ramp: Option<&chars::Ramp>,
+    renderer: &render::Renderer,
 ) -> anyhow::Result<i32> {
     // Stills render a single frame and print it once; `--loop` only applies to
     // animated inputs, which stay infinite (0) unless told otherwise.
@@ -167,6 +187,8 @@ fn run_playback(
             height_cap: None,
             fps,
             ramp,
+            renderer,
+            max_rows: term.size().1,
         },
     );
 

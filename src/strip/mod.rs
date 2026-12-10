@@ -36,6 +36,7 @@ pub fn run(
     input: &Path,
     media: &MediaInfo,
     ramp: Option<&Ramp>,
+    renderer: &crate::render::Renderer,
 ) -> anyhow::Result<()> {
     if !tty::is_tty(1) {
         bail!("strip mode needs a terminal on stdout");
@@ -114,6 +115,8 @@ pub fn run(
             height_cap: cap,
             fps,
             ramp,
+            renderer,
+            max_rows: strip,
         },
     );
     let prepared = frames::prepare(input, media, &opts, args.no_cache, args.cache_max_size)?;

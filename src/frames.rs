@@ -29,6 +29,8 @@ pub struct RenderRequest<'a> {
     pub height_cap: Option<u16>,
     pub fps: f32,
     pub ramp: Option<&'a Ramp>,
+    pub renderer: &'a render::Renderer,
+    pub max_rows: u16,
 }
 
 /// The single place the art-mode precedence lives: colour only applies when no
@@ -45,6 +47,8 @@ pub fn render_options(args: &cli::Args, req: RenderRequest<'_>) -> RenderOptions
         map: req.ramp.cloned(),
         src_w: req.media.width,
         src_h: req.media.height,
+        renderer: req.renderer.clone(),
+        max_rows: req.max_rows,
     }
 }
 
@@ -59,7 +63,7 @@ pub fn prepare(
 ) -> anyhow::Result<Prepared> {
     // The cache key must change when either renderer tool changes, or an
     // upgrade would keep serving frames made by the old version.
-    let (converter, ffmpeg) = render::tool_versions()?;
+    let (converter, ffmpeg) = render::tool_versions(&opts.renderer)?;
     let fingerprint = format!(
         "{};converter={converter};ffmpeg={ffmpeg}",
         opts.fingerprint()
@@ -125,6 +129,8 @@ mod tests {
     use crate::probe::{MediaInfo, MediaKind};
     use clap::Parser;
 
+    const CONVERTER: render::Renderer = render::Renderer::Converter;
+
     fn args_with(extra: &[&str]) -> crate::cli::Args {
         let mut argv = vec!["asciifetch", "x"];
         argv.extend(extra);
@@ -149,6 +155,8 @@ mod tests {
             height_cap: None,
             fps: 30.0,
             ramp,
+            renderer: &CONVERTER,
+            max_rows: 24,
         }
     }
 
@@ -204,6 +212,8 @@ mod tests {
                 height_cap: Some(8),
                 fps: 12.0,
                 ramp: None,
+                renderer: &CONVERTER,
+                max_rows: 24,
             },
         );
         assert_eq!(sized.rows, Some(10));

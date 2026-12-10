@@ -685,6 +685,27 @@ fn a_wide_ramp_pins_and_stop_releases_it() {
 }
 
 #[test]
+fn a_chafa_request_without_chafa_exits_one_with_a_hint() {
+    let h = Harness::new();
+    let fixture = h.fixture().to_string_lossy();
+    let line = format!(
+        "PATH=/nonexistent {} {} --symbols block",
+        quote(BIN),
+        quote(&fixture)
+    );
+    let (bytes, status) = h.run_line(&line, Duration::from_millis(300));
+    assert_eq!(
+        status.code(),
+        Some(1),
+        "missing chafa should be an environment error:\n{}",
+        String::from_utf8_lossy(&bytes)
+    );
+    let text = String::from_utf8_lossy(&bytes);
+    assert!(text.contains("chafa"), "no chafa hint: {text}");
+    assert!(text.contains("install chafa"), "no install hint: {text}");
+}
+
+#[test]
 fn stopping_a_pinned_fetch_restores_the_region() {
     let h = Harness::new();
     let _run = h.start_pin(&["--fps", "2"]);

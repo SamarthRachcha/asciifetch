@@ -45,6 +45,8 @@ fn help_lists_every_documented_flag() {
         "--stop",
         "--strip-rows",
         "--chars <",
+        "--renderer <",
+        "--symbols <",
     ] {
         assert!(s.contains(flag), "help did not mention `{flag}`:\n{s}");
     }
@@ -143,6 +145,31 @@ fn info_interval_is_the_documented_name() {
         .output()
         .unwrap();
     assert_eq!(out.status.code(), Some(2));
+}
+
+#[test]
+fn chafa_flags_conflict_as_documented() {
+    for args in [
+        vec![
+            "example.mp4",
+            "--renderer",
+            "converter",
+            "--symbols",
+            "block",
+        ],
+        vec!["example.mp4", "--renderer", "chafa", "--chars", "kanji"],
+        vec!["example.mp4", "--renderer", "chafa", "-m", " .#"],
+        vec!["example.mp4", "--symbols", "block", "-m", " .#"],
+        vec!["example.mp4", "--symbols", "block", "-b"],
+    ] {
+        let out = bin().args(&args).output().unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "expected a usage error for {args:?}:\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
 }
 
 #[test]

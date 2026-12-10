@@ -64,12 +64,29 @@ pub struct Args {
     pub map: Option<String>,
 
     /// Named glyph ramp: ascii, blocks, kana, kanji, emoji, or a config name
-    #[arg(long, value_name = "SET", conflicts_with_all = ["map", "braille"])]
+    #[arg(
+        long,
+        value_name = "SET",
+        conflicts_with_all = ["map", "braille", "symbols"]
+    )]
     pub chars: Option<String>,
 
     /// Use the braille renderer
     #[arg(short = 'b', long)]
     pub braille: bool,
+
+    /// Frame renderer
+    #[arg(long, value_enum, default_value = "auto")]
+    pub renderer: crate::render::RendererChoice,
+
+    /// chafa symbol expression; implies the chafa renderer
+    #[arg(
+        long,
+        value_name = "EXPR",
+        allow_hyphen_values = true,
+        conflicts_with_all = ["map", "chars", "braille"]
+    )]
+    pub symbols: Option<String>,
 
     /// System-info refresh period in milliseconds
     #[arg(long = "info-interval", value_name = "MS", default_value_t = 1000)]
@@ -311,6 +328,33 @@ mod tests {
         let args = Args::try_parse_from(["asciifetch", "in.mp4", "-m", " .#", "-b"]).unwrap();
         assert!(args.braille);
         assert_eq!(args.map.as_deref(), Some(" .#"));
+    }
+
+    #[test]
+    fn renderer_and_symbols_parse_every_documented_value() {
+        for value in ["auto", "converter", "chafa"] {
+            assert!(
+                Args::try_parse_from(["asciifetch", "in.mp4", "--renderer", value]).is_ok(),
+                "{value}"
+            );
+        }
+        assert!(Args::try_parse_from(["asciifetch", "in.mp4", "--renderer", "pixels"]).is_err());
+        let args = Args::try_parse_from(["asciifetch", "in.mp4", "--symbols", "-braille"]).unwrap();
+        assert_eq!(args.symbols.as_deref(), Some("-braille"));
+        assert_eq!(args.renderer, crate::render::RendererChoice::Auto);
+    }
+
+    #[test]
+    fn symbols_conflicts_with_ramps_and_braille() {
+        for extra in [
+            &["--symbols", "block", "--chars", "kanji"][..],
+            &["--symbols", "block", "-m", " .#"][..],
+            &["--symbols", "block", "-b"][..],
+        ] {
+            let mut argv = vec!["asciifetch", "in.mp4"];
+            argv.extend(extra);
+            assert!(Args::try_parse_from(argv).is_err(), "{extra:?}");
+        }
     }
 
     #[test]
