@@ -705,6 +705,110 @@ fn a_chafa_request_without_chafa_exits_one_with_a_hint() {
     assert!(text.contains("install chafa"), "no install hint: {text}");
 }
 
+fn chafa_present() -> bool {
+    Command::new("chafa")
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success())
+}
+
+#[test]
+fn a_pixels_still_prints_a_kitty_blob_with_info_below() {
+    if !chafa_present() {
+        eprintln!("skipping pixels still test: chafa is not on PATH");
+        return;
+    }
+    let h = Harness::new();
+    let dir = tempfile::tempdir().unwrap();
+    let png = dir.path().join("still.png");
+    let status = Command::new("ffmpeg")
+        .args([
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc=size=64x48",
+            "-vframes",
+            "1",
+            "-y",
+        ])
+        .arg(&png)
+        .status()
+        .expect("run ffmpeg");
+    assert!(status.success(), "ffmpeg failed to build the still");
+    let line = format!("{} {} --pixels", quote(BIN), quote(&png.to_string_lossy()));
+    let (bytes, status) = h.run_line(&line, Duration::from_millis(400));
+    assert_eq!(
+        status.code(),
+        Some(0),
+        "the pixels still failed:\n{}",
+        String::from_utf8_lossy(&bytes)
+    );
+    assert!(
+        contains(&bytes, b"\x1b_Ga=T"),
+        "no kitty image in the output:\n{}",
+        String::from_utf8_lossy(&bytes)
+    );
+    assert!(
+        contains(&bytes, b"\x1b\\\nFAKE_OS"),
+        "info is not below the image:\n{}",
+        String::from_utf8_lossy(&bytes)
+    );
+}
+
+#[test]
+fn a_pixels_full_run_plays_and_restores() {
+    if !chafa_present() {
+        eprintln!("skipping pixels full test: chafa is not on PATH");
+        return;
+    }
+    let h = Harness::new();
+    let line = h.line_for(&["--full", "--pixels", "--loop", "1"]);
+    let (bytes, status) = h.run_line(&line, Duration::from_millis(300));
+    assert_eq!(
+        status.code(),
+        Some(0),
+        "the pixels full run failed:\n{}",
+        String::from_utf8_lossy(&bytes)
+    );
+    assert!(
+        contains(&bytes, b"\x1b_Ga=T"),
+        "no kitty image in the output:\n{}",
+        String::from_utf8_lossy(&bytes)
+    );
+    assert!(
+        contains(&bytes, b"\x1b\\\nFAKE_OS"),
+        "info is not below the image:\n{}",
+        String::from_utf8_lossy(&bytes)
+    );
+    assert!(
+        contains(&bytes, b"\x1b[?25h"),
+        "cursor was not restored:\n{}",
+        String::from_utf8_lossy(&bytes)
+    );
+}
+
+#[test]
+fn a_pixels_request_without_chafa_exits_one_with_a_hint() {
+    let h = Harness::new();
+    let fixture = h.fixture().to_string_lossy();
+    let line = format!(
+        "PATH=/nonexistent {} {} --pixels --full",
+        quote(BIN),
+        quote(&fixture)
+    );
+    let (bytes, status) = h.run_line(&line, Duration::from_millis(300));
+    assert_eq!(
+        status.code(),
+        Some(1),
+        "missing chafa should be an environment error:\n{}",
+        String::from_utf8_lossy(&bytes)
+    );
+    let text = String::from_utf8_lossy(&bytes);
+    assert!(text.contains("install chafa"), "no install hint: {text}");
+}
+
 #[test]
 fn stopping_a_pinned_fetch_restores_the_region() {
     let h = Harness::new();

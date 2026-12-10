@@ -44,6 +44,10 @@ pub struct RunOpts {
     pub no_fetch: bool,
     pub no_key_exit: bool,
     pub loops: u32,
+    /// Frames are kitty-graphics pixel blobs (`--pixels`): paint them raw
+    /// with info below the image instead of composing text lines. Compat
+    /// only; the caller forces Compat when this is set.
+    pub pixels: bool,
 }
 
 impl Backend {
@@ -108,6 +112,15 @@ impl Backend {
                     };
                     let index = compat::frame_at(0, manifest.fps, manifest.frame_count, opts.loops)
                         .unwrap_or(0);
+                    if opts.pixels {
+                        let blob = read_frame_bytes(dir, index)?;
+                        term.compose_ready()?;
+                        write_blob(&blob)?;
+                        if !info.is_empty() {
+                            write_lines(&info)?;
+                        }
+                        return Ok(());
+                    }
                     let art = read_frame(dir, index)?;
                     let lines = compat::compose(&art, &info, 2);
                     term.compose_ready()?;
@@ -173,10 +186,19 @@ fn run_compat_animated(
             }
         }
 
-        let art = read_frame(dir, index)?;
-        let lines = compat::compose(&art, &info, 2);
-        term.compose_ready()?;
-        write_lines(&lines)?;
+        if opts.pixels {
+            let blob = read_frame_bytes(dir, index)?;
+            term.compose_ready()?;
+            write_blob(&blob)?;
+            if !info.is_empty() {
+                write_lines(&info)?;
+            }
+        } else {
+            let art = read_frame(dir, index)?;
+            let lines = compat::compose(&art, &info, 2);
+            term.compose_ready()?;
+            write_lines(&lines)?;
+        }
 
         // Sleep only the remainder of this iteration's budget: the frame index
         // comes from absolute elapsed time, so overruns drop frames instead of
@@ -308,6 +330,27 @@ fn read_frame(dir: &Path, index: u32) -> anyhow::Result<Vec<String>> {
     let bytes = std::fs::read(&path)
         .with_context(|| format!("failed to read cached frame {}", path.display()))?;
     Ok(crate::frames::split_lines(&String::from_utf8_lossy(&bytes)))
+}
+
+/// Raw frame bytes for pixels mode: one kitty-graphics blob, never split
+/// or composed — splitting/clipping would corrupt the escape sequence.
+fn read_frame_bytes(dir: &Path, index: u32) -> anyhow::Result<Vec<u8>> {
+    let path = crate::frames::frame_path(dir, index);
+    std::fs::read(&path).with_context(|| format!("failed to read cached frame {}", path.display()))
+}
+
+/// Write one pixels blob verbatim, guaranteeing the trailing newline the
+/// info-below placement relies on (spike-verified cursor behaviour).
+fn write_blob(blob: &[u8]) -> anyhow::Result<()> {
+    use std::io::Write;
+    let stdout = std::io::stdout();
+    let mut out = stdout.lock();
+    out.write_all(blob)?;
+    if !blob.ends_with(b"\n") {
+        out.write_all(b"\n")?;
+    }
+    out.flush()?;
+    Ok(())
 }
 
 /// Reprint the last frame after a clean native exit.
@@ -835,6 +878,7 @@ mod tests {
             no_fetch: true,
             no_key_exit: false,
             loops: 0,
+            pixels: false,
         };
         let m = manifest(20.0, 2);
         let lines = build_final_lines(dir.path(), &m, &opts, Path::new("/nonexistent")).unwrap();

@@ -169,7 +169,7 @@ fn run_playback(
 
     // The native backend cannot suppress fastfetch's own info column, so
     // `--no-fetch` is served by the compat compositor regardless of `--backend`.
-    let choice = if args.no_fetch {
+    let choice = if args.no_fetch || matches!(renderer, render::Renderer::Pixels) {
         BackendChoice::Compat
     } else {
         args.backend
@@ -220,6 +220,7 @@ fn run_playback(
         no_fetch: args.no_fetch,
         no_key_exit: args.no_key_exit,
         loops,
+        pixels: matches!(renderer, render::Renderer::Pixels),
     };
 
     backend.run(&prepared.dir, &prepared.manifest, &run_opts, term)?;

@@ -245,6 +245,7 @@ fn play_once(args: &cli::Args, prepared: &frames::Prepared, info: &[String]) -> 
         no_fetch: args.no_fetch,
         no_key_exit: false,
         loops: 1,
+        pixels: false,
     };
     let mut term = Terminal::enter()?;
     backend::play_inline(
