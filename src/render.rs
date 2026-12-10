@@ -183,7 +183,7 @@ impl RenderOptions {
             Renderer::Pixels => {
                 let (cols, rows) = pixels_size(self);
                 format!(
-                    "renderer=pixels;enc=png2;size={cols}x{rows};px={}x{}",
+                    "renderer=pixels;enc=png3;size={cols}x{rows};px={}x{}",
                     u32::from(cols) * u32::from(self.cell_px_w),
                     u32::from(rows) * u32::from(self.cell_px_h),
                 )
@@ -364,7 +364,7 @@ pub fn pixels_size(opts: &RenderOptions) -> (u16, u16) {
 /// (see `ffmpeg_args`) and `--scale max` makes chafa fill the cell view.
 /// Version tag reported for the built-in pixels encoder in cache keys
 /// and manifests. Bump when the emitted blob shape changes.
-pub(crate) const PIXELS_ENCODER_VERSION: &str = "asciifetch-kitty-png-2";
+pub(crate) const PIXELS_ENCODER_VERSION: &str = "asciifetch-kitty-png-3";
 
 /// One kitty-graphics transmission blob for a padded PNG frame.
 ///
@@ -373,6 +373,12 @@ pub(crate) const PIXELS_ENCODER_VERSION: &str = "asciifetch-kitty-png-2";
 /// what made pixels playback/rendering crawl. The preceding ffmpeg step
 /// pads the PNG to this exact pixel box, so `s`/`v` are the box dims and
 /// `c`/`r` the cell box. Ends with ST + newline (info-below flow).
+///
+/// Every frame reuses image id 1 / placement 1 (`i=1,p=1`): without it,
+/// each `a=T` transmission stacks a new image and animation frames
+/// accumulate as offset ghost layers (verified in kitty + Ghostty
+/// screenshots). With a fixed id the terminal replaces the image data
+/// in place — one frame, swapped atomically.
 ///
 /// Protocol detail that matters: `m` (more-chunks) is a control
 /// parameter in the comma list *before* the `;`, never payload — putting
@@ -390,7 +396,7 @@ pub fn pixels_frame(png: &[u8], opts: &RenderOptions) -> Vec<u8> {
         if index == 0 {
             out.extend_from_slice(
                 format!(
-                    "\x1b_Ga=T,f=100,s={px_w},v={px_h},c={cols},r={rows},q=2,m={};",
+                    "\x1b_Ga=T,f=100,i=1,p=1,s={px_w},v={px_h},c={cols},r={rows},q=2,m={};",
                     u8::from(more)
                 )
                 .as_bytes(),
@@ -403,7 +409,7 @@ pub fn pixels_frame(png: &[u8], opts: &RenderOptions) -> Vec<u8> {
     }
     if chunks.is_empty() {
         out.extend_from_slice(
-            format!("\x1b_Ga=T,f=100,s={px_w},v={px_h},c={cols},r={rows},q=2,m=0;\x1b\\")
+            format!("\x1b_Ga=T,f=100,i=1,p=1,s={px_w},v={px_h},c={cols},r={rows},q=2,m=0;\x1b\\")
                 .as_bytes(),
         );
     }
@@ -1077,7 +1083,7 @@ mod tests {
         o.renderer = Renderer::Pixels;
         let blob = pixels_frame(b"hello", &o);
         assert!(
-            blob.starts_with(b"\x1b_Ga=T,f=100,s=400,v=480,c=40,r=24,q=2,m=0;"),
+            blob.starts_with(b"\x1b_Ga=T,f=100,i=1,p=1,s=400,v=480,c=40,r=24,q=2,m=0;"),
             "{:?}",
             String::from_utf8_lossy(&blob[..blob.len().min(60)])
         );
@@ -1137,7 +1143,7 @@ mod tests {
         b.cell_px_w = 8;
         assert_ne!(a.fingerprint(), b.fingerprint());
         assert!(
-            a.fingerprint().contains("renderer=pixels;enc=png2"),
+            a.fingerprint().contains("renderer=pixels;enc=png3"),
             "{}",
             a.fingerprint()
         );
@@ -1244,7 +1250,7 @@ mod tests {
         let (converter, ffmpeg) = tool_versions(&Renderer::Converter).unwrap();
         assert!(!converter.is_empty() && !ffmpeg.is_empty());
         let (pixels, ffmpeg) = tool_versions(&Renderer::Pixels).unwrap();
-        assert_eq!(pixels, "asciifetch-kitty-png-2");
+        assert_eq!(pixels, "asciifetch-kitty-png-3");
         assert!(!ffmpeg.is_empty());
         if crate::backend::which("chafa").is_none() {
             return;

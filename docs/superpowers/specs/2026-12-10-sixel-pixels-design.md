@@ -191,7 +191,7 @@ the emitted dimensions equal the requested pixel box.
 ### Cache fingerprint and manifest
 
 Base stays `asciifetch-render-v2`; pixels appends
-`renderer=pixels;enc=png2;size={cols}x{rows};px={px_w}x{px_h}`. `manifest.converter`
+`renderer=pixels;enc=png3;size={cols}x{rows};px={px_w}x{px_h}`. `manifest.converter`
 stores the pixels encoder tag (`asciifetch-kitty-png-2`),
 `tool_versions(&Renderer::Pixels)` returns that tag + ffmpeg's version.
 Symbol and
