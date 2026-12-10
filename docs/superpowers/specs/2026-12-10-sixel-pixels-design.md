@@ -1,7 +1,7 @@
 # Pixels: show the media itself, pixel for pixel
 
 Date: 2026-12-10
-Status: proposed
+Status: implemented
 
 ## Intent
 
