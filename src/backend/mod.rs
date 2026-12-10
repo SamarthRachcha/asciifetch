@@ -362,6 +362,32 @@ fn kitty_cols(blob: &[u8]) -> Option<u16> {
     (digits > 0).then(|| u16::try_from(value).ok())?
 }
 
+/// Positioned, width-clipped info rows for beside-image placement, or
+/// `None` when the image leaves no room (`cols + gap + min-info` must
+/// fit the terminal). Clipping to the remaining columns guarantees a
+/// long fastfetch line can never wrap back over the image.
+fn beside_rows(info: &[String], cols: u32, term_cols: u32) -> Option<Vec<String>> {
+    const INFO_GAP: u32 = 2;
+    const MIN_INFO: u32 = 8;
+    if cols == 0 || cols + INFO_GAP + MIN_INFO > term_cols {
+        return None;
+    }
+    let col = cols + INFO_GAP + 1; // 1-based cursor column
+    let remaining = (term_cols + 1 - col) as usize;
+    Some(
+        info.iter()
+            .enumerate()
+            .map(|(index, line)| {
+                format!(
+                    "\x1b[{};{col}H{}\x1b[K",
+                    index + 1,
+                    crate::ansi::clip_visible(line, remaining)
+                )
+            })
+            .collect(),
+    )
+}
+
 /// Paint one pixels blob plus the info column.
 ///
 /// Beside the image (absolute cursor positioning) when it fits —
@@ -374,26 +400,18 @@ fn paint_pixels(blob: &[u8], info: &[String], term: &mut Terminal) -> anyhow::Re
         return Ok(());
     }
     let cols = u32::from(kitty_cols(blob).unwrap_or(0));
-    let term_cols = u32::from(term.size().0);
-    const INFO_GAP: u32 = 2;
-    const MIN_INFO: u32 = 8;
-    if cols > 0 && cols + INFO_GAP + MIN_INFO <= term_cols {
-        use std::io::Write;
-        let stdout = std::io::stdout();
-        let mut out = stdout.lock();
-        for (index, line) in info.iter().enumerate() {
-            write!(
-                out,
-                "\x1b[{};{}H{}\x1b[K",
-                index + 1,
-                cols + INFO_GAP + 1,
-                line
-            )?;
+    match beside_rows(info, cols, u32::from(term.size().0)) {
+        Some(rows) => {
+            use std::io::Write;
+            let stdout = std::io::stdout();
+            let mut out = stdout.lock();
+            for row in &rows {
+                out.write_all(row.as_bytes())?;
+            }
+            out.flush()?;
+            Ok(())
         }
-        out.flush()?;
-        Ok(())
-    } else {
-        write_lines(info)
+        None => write_lines(info),
     }
 }
 
@@ -640,6 +658,21 @@ mod tests {
         );
         assert_eq!(kitty_cols(b"no image here"), None);
         assert_eq!(kitty_cols(b"\x1b_Ga=T,f=100,s=400"), None);
+    }
+
+    #[test]
+    fn beside_rows_position_and_clip_info_lines() {
+        let info = vec!["short".to_string(), "x".repeat(100), "ok".to_string()];
+        let rows = beside_rows(&info, 40, 80).expect("fits beside");
+        assert_eq!(rows.len(), 3);
+        assert!(rows[0].starts_with("\x1b[1;43Hshort"), "{rows:?}");
+        // Long line clipped to the remaining 38 columns (cols 43..=80),
+        // so it can never wrap back over the image.
+        assert_eq!(crate::ansi::visible_width(&rows[1]), 38, "{rows:?}");
+        assert!(rows[2].starts_with("\x1b[3;43Hok"), "{rows:?}");
+        // Too wide: image 76 + gap 2 + min-info 8 > 80 → below fallback.
+        assert!(beside_rows(&info, 76, 80).is_none());
+        assert!(beside_rows(&info, 0, 80).is_none());
     }
 
     #[test]
