@@ -183,7 +183,7 @@ impl RenderOptions {
             Renderer::Pixels => {
                 let (cols, rows) = pixels_size(self);
                 format!(
-                    "renderer=pixels;enc=png3;size={cols}x{rows};px={}x{}",
+                    "renderer=pixels;enc=png4;size={cols}x{rows};px={}x{}",
                     u32::from(cols) * u32::from(self.cell_px_w),
                     u32::from(rows) * u32::from(self.cell_px_h),
                 )
@@ -261,7 +261,7 @@ pub fn ffmpeg_args(
         let px_w = u32::from(cols) * u32::from(opts.cell_px_w.max(1));
         let px_h = u32::from(rows) * u32::from(opts.cell_px_h.max(1));
         let filter = format!(
-            "scale={px_w}:{px_h}:force_original_aspect_ratio=decrease,format=rgba,pad={px_w}:{px_h}:(ow-iw)/2:(oh-ih)/2:color=black@0.0"
+            "scale={px_w}:{px_h}:force_original_aspect_ratio=decrease,format=rgba,pad={px_w}:{px_h}:(ow-iw)/2:0:color=black@0.0"
         );
         match media.kind {
             MediaKind::Animated => args.push(format!("fps={},{}", fps_label(opts.fps), filter)),
@@ -353,7 +353,7 @@ fn wide_size(opts: &RenderOptions) -> (u16, u16) {
 /// budget (terminal rows in `--full`/stills). No stretch: the extracted
 /// PNG is padded to this box's pixel size and chafa fits it exactly.
 pub fn pixels_size(opts: &RenderOptions) -> (u16, u16) {
-    let rows = opts.rows.unwrap_or(opts.max_rows);
+    let rows = opts.rows.or(opts.height_cap).unwrap_or(opts.max_rows);
     (opts.cols.max(1), rows.max(1))
 }
 
@@ -364,7 +364,7 @@ pub fn pixels_size(opts: &RenderOptions) -> (u16, u16) {
 /// (see `ffmpeg_args`) and `--scale max` makes chafa fill the cell view.
 /// Version tag reported for the built-in pixels encoder in cache keys
 /// and manifests. Bump when the emitted blob shape changes.
-pub(crate) const PIXELS_ENCODER_VERSION: &str = "asciifetch-kitty-png-3";
+pub(crate) const PIXELS_ENCODER_VERSION: &str = "asciifetch-kitty-png-4";
 
 /// One kitty-graphics transmission blob for a padded PNG frame.
 ///
@@ -1115,6 +1115,17 @@ mod tests {
     }
 
     #[test]
+    fn pixels_size_honors_the_height_cap() {
+        let mut o = opts(40);
+        o.renderer = Renderer::Pixels;
+        assert_eq!(pixels_size(&o), (40, 24));
+        o.height_cap = Some(6);
+        assert_eq!(pixels_size(&o), (40, 6));
+        o.rows = Some(9);
+        assert_eq!(pixels_size(&o), (40, 9));
+    }
+
+    #[test]
     fn pixels_ffmpeg_args_use_the_pixel_box() {
         let mut o = opts(40);
         o.cell_px_w = 10;
@@ -1128,7 +1139,7 @@ mod tests {
         );
         assert!(
             a.iter().any(|x| x
-                == "fps=30,scale=400:360:force_original_aspect_ratio=decrease,format=rgba,pad=400:360:(ow-iw)/2:(oh-ih)/2:color=black@0.0"),
+                == "fps=30,scale=400:360:force_original_aspect_ratio=decrease,format=rgba,pad=400:360:(ow-iw)/2:0:color=black@0.0"),
             "{a:?}"
         );
     }
@@ -1143,7 +1154,7 @@ mod tests {
         b.cell_px_w = 8;
         assert_ne!(a.fingerprint(), b.fingerprint());
         assert!(
-            a.fingerprint().contains("renderer=pixels;enc=png3"),
+            a.fingerprint().contains("renderer=pixels;enc=png4"),
             "{}",
             a.fingerprint()
         );
@@ -1250,7 +1261,7 @@ mod tests {
         let (converter, ffmpeg) = tool_versions(&Renderer::Converter).unwrap();
         assert!(!converter.is_empty() && !ffmpeg.is_empty());
         let (pixels, ffmpeg) = tool_versions(&Renderer::Pixels).unwrap();
-        assert_eq!(pixels, "asciifetch-kitty-png-3");
+        assert_eq!(pixels, "asciifetch-kitty-png-4");
         assert!(!ffmpeg.is_empty());
         if crate::backend::which("chafa").is_none() {
             return;
