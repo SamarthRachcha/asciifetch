@@ -8,7 +8,7 @@ Status: implemented
 Today the art is drawn with the renderer's default ASCII ramp, its fixed
 "complex" ramp, or braille. The user wants to draw with *other glyphs* —
 Japanese kanji, emoji, and symbol ramps from other writing systems — in every
-mode (still, in-place play-once, `--full`, `--pin`, `--strip`), and also wants
+mode (still, in-place play-once, `--full`, pinned-by-default, `--strip`), and also wants
 the option of a better symbol renderer (chafa) for its geometric sets and
 colour.
 
@@ -247,7 +247,7 @@ Only named ramps live here; nothing else is configurable (flags stay flags).
   ramp string here, so the rest of the code sees only one `map` value.
 - This resolution runs once in `run`, before `probe`/`Terminal::enter`, and the
   resolved ramp is threaded into the render options; every playback mode
-  (stills, in-place, `--full`, `--pin`, `--strip`) sees the same value.
+  (stills, in-place, `--full`, pinned-by-default, `--strip`) sees the same value.
 
 ### Converter path
 
@@ -299,7 +299,7 @@ chafa <png> -f symbols -O 0 --probe off --animate off --relative off
 - `w = cols`; `h = rows` when explicit (with `--stretch`, matching the
   converter's `-d`), else `height_cap.unwrap_or(max_rows)`.
 - `max_rows` is the row budget the caller knows: terminal rows for stills and
-  `--full`, the block height for `--pin`/`--strip`.
+  `--full`, the block height for pinned/`--strip`.
 - `-c none` for `--grayscale` or `--braille`; otherwise `-c full --fg-only`.
   Colour SGR is already handled by clipping/compositing.
 - Missing chafa in a chafa-requested run: exit 1, message names the fix
@@ -352,7 +352,7 @@ chafa <png> -f symbols -O 0 --probe off --animate off --relative off
 
 ### Modes and existing flags
 
-- One renderer per run: stills, in-place, `--full`, `--pin`, `--strip` all use
+- One renderer per run: stills, in-place, `--full`, pinned, `--strip` all use
   the same frames; `--no-cache` keeps its current restrictions.
 - `--no-fetch`, `--fastfetch-args`, `--backend`, `--info-interval` are
   untouched; `--backend` remains playback-only and is independent of
@@ -386,7 +386,7 @@ Integration (pty, and a real tmux check):
 - `--chars kanji` / `--chars emoji` still/in-place: every frame line's visible
   width fits the target, glyphs come from the ramp, no proxy glyph remains, no
   wrap.
-- `--pin` and `--strip` start with a wide ramp and `asciifetch --stop` releases
+- Pinned mode and `--strip` start with a wide ramp and `asciifetch --stop` releases
   them; `--full` renders wide art beside info.
 - chafa end-to-end gated on `which chafa` (skip otherwise); a PATH without
   chafa exercises the exit-1 hint.
