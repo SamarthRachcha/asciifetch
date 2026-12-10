@@ -172,9 +172,8 @@ which become the ideographic space so the whole ramp is wide. Double-cell ramps
 are rendered at half the rune count, so the art keeps the requested column count
 and its aspect instead of doubling in width.
 
-`--chars` conflicts with `-m/--map` (use one), with `--braille`, and with
-`--symbols` (the optional chafa renderer, below). The legacy `-m` + `-b` pair is
-still accepted: braille wins, exactly as before.
+`--chars` conflicts with `-m/--map` (use one) and with `--braille`. The legacy
+`-m` + `-b` pair is still accepted: braille wins, exactly as before.
 
 ### Named ramps in the config file
 

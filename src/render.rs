@@ -173,7 +173,8 @@ pub fn converter_args(frame: &Path, opts: &RenderOptions) -> Vec<String> {
 /// Rune width and row count for a two-cell ramp.
 ///
 /// Each rune occupies two terminal cells, so the converter is asked for half
-/// the columns and the row count that preserves the source aspect.
+/// the columns and the row count that preserves the source aspect. An odd
+/// column request therefore renders one cell narrower; the compositor pads it.
 fn wide_size(opts: &RenderOptions) -> (u16, u16) {
     let cols = u64::from(opts.cols.max(1));
     let src_w = u64::from(opts.src_w.max(1));

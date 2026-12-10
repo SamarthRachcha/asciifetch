@@ -175,10 +175,7 @@ mod tests {
     fn render_options_carries_the_resolved_ramp_and_source_dims() {
         let media = media();
         let kanji = Ramp::parse("　丶小木森").unwrap();
-        let opts = render_options(
-            &args_with(&["--chars", "kanji"]),
-            request(&media, Some(&kanji)),
-        );
+        let opts = render_options(&args_with(&[]), request(&media, Some(&kanji)));
         assert_eq!(opts.map.as_ref(), Some(&kanji));
         assert_eq!(opts.src_w, 64);
         assert_eq!(opts.src_h, 48);
