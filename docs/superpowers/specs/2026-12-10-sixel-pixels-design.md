@@ -11,8 +11,8 @@ converted to ASCII — but still driven through asciifetch commands in the
 terminal:
 
 ```console
-$ asciifetch clip.mp4 --sixel            # the video, as pixels (Ghostty)
-$ asciifetch photo.png --sixel --full    # the photo itself (stills print once anyway)
+$ asciifetch clip.mp4 --sixel --full    # the video, as pixels (Ghostty)
+$ asciifetch photo.png --sixel           # the photo itself (stills print once)
 ```
 
 The chosen mechanism (see Approaches) is sixel output produced by the
@@ -129,9 +129,13 @@ second target terminal actually demands it.
   same pattern as today's symbol conflicts. `--renderer chafa` +
   `--sixel` is accepted (redundant, same result). `-g`/`-C` are accepted
   and have no effect on sixel output (documented).
-- `--sixel` with an animated input in pinned or strip mode → exit 2
-  before probe: `--sixel needs --full (or a still image)`. Stills are
-  unaffected (they always print once). `--no-cache` rules unchanged.
+- `--sixel` with an animated input in pinned or strip mode → exit 2 with
+  the fix (`--full`). Stills need no `--full` (they always print once).
+  *Builder's call, from review:* animated-vs-still is only known after
+  `probe`, so this check lands after probe, beside the existing
+  `--no-cache` mode check and before any `--clear-cache` side effects.
+  Exit-code precedence is therefore: chafa preflight (1, before probe) →
+  probe failure (1) → sixel mode rejection (2). `--no-cache` rules unchanged.
 
 ### Renderer resolution and preflight (`main::run`)
 
@@ -247,9 +251,10 @@ Resolved during implementation, in this order:
   newline, no `\n` inside the DCS.
 - CLI (exit codes): `--sixel --chars kanji` → 2; `--sixel -m x` → 2;
   `--sixel --renderer converter` → 2; `--sixel` on an animated fixture
-  without `--full` → 2. Pinned/strip rejection happens before probe, so
-  these need no renderable input beyond an existing file — match the
-  existing hermetic CLI-test patterns (`XDG_CONFIG_HOME` pinned).
+  without `--full` → 2. The mode rejection runs after probe, so its test
+  needs a probeable animated fixture (the repo's `example.mp4` or the pty
+  harness's generated GIF) — builder's choice; the flag-conflict tests
+  stay hermetic with a nonexistent path as today.
 - PTY: `--sixel` still contains a DCS intro in captured output; a short
   `--full --loop 1` sixel run exits 0; `PATH` without chafa +
   `--sixel --full` exits 1 with the hint (existing preflight test shape).
