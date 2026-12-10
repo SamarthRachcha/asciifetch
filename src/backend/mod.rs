@@ -115,10 +115,7 @@ impl Backend {
                     if opts.pixels {
                         let blob = read_frame_bytes(dir, index)?;
                         term.compose_ready()?;
-                        write_blob(&blob)?;
-                        if !info.is_empty() {
-                            write_lines(&info)?;
-                        }
+                        paint_pixels(&blob, &info, term)?;
                         return Ok(());
                     }
                     let art = read_frame(dir, index)?;
@@ -189,10 +186,7 @@ fn run_compat_animated(
         if opts.pixels {
             let blob = read_frame_bytes(dir, index)?;
             term.compose_ready()?;
-            write_blob(&blob)?;
-            if !info.is_empty() {
-                write_lines(&info)?;
-            }
+            paint_pixels(&blob, &info, term)?;
         } else {
             let art = read_frame(dir, index)?;
             let lines = compat::compose(&art, &info, 2);
@@ -351,6 +345,56 @@ fn write_blob(blob: &[u8]) -> anyhow::Result<()> {
     }
     out.flush()?;
     Ok(())
+}
+
+/// Cell width declared in a kitty blob's header (`c=`), if present.
+fn kitty_cols(blob: &[u8]) -> Option<u16> {
+    let at = blob.windows(3).position(|w| w == b",c=")? + 3;
+    let mut value: u32 = 0;
+    let mut digits = 0;
+    for &byte in &blob[at..] {
+        if !byte.is_ascii_digit() {
+            break;
+        }
+        value = value * 10 + u32::from(byte - b'0');
+        digits += 1;
+    }
+    (digits > 0).then(|| u16::try_from(value).ok())?
+}
+
+/// Paint one pixels blob plus the info column.
+///
+/// Beside the image (absolute cursor positioning) when it fits —
+/// `cols + gap + min-info ≤ term cols` — else below it. The blob's
+/// trailing newline leaves the cursor below the image, which the
+/// below path uses directly; the beside path repositions per line.
+fn paint_pixels(blob: &[u8], info: &[String], term: &mut Terminal) -> anyhow::Result<()> {
+    write_blob(blob)?;
+    if info.is_empty() {
+        return Ok(());
+    }
+    let cols = u32::from(kitty_cols(blob).unwrap_or(0));
+    let term_cols = u32::from(term.size().0);
+    const INFO_GAP: u32 = 2;
+    const MIN_INFO: u32 = 8;
+    if cols > 0 && cols + INFO_GAP + MIN_INFO <= term_cols {
+        use std::io::Write;
+        let stdout = std::io::stdout();
+        let mut out = stdout.lock();
+        for (index, line) in info.iter().enumerate() {
+            write!(
+                out,
+                "\x1b[{};{}H{}\x1b[K",
+                index + 1,
+                cols + INFO_GAP + 1,
+                line
+            )?;
+        }
+        out.flush()?;
+        Ok(())
+    } else {
+        write_lines(info)
+    }
 }
 
 /// Reprint the last frame after a clean native exit.
@@ -587,6 +631,16 @@ mod tests {
     use crate::manifest::Manifest;
     use crate::term::{FakeKeys, Key};
     use std::path::Path;
+
+    #[test]
+    fn kitty_cols_parses_the_header_cell_count() {
+        assert_eq!(
+            kitty_cols(b"\x1b_Ga=T,f=100,s=400,v=480,c=40,r=24,q=2;m=0;AAAA\x1b\\\n"),
+            Some(40)
+        );
+        assert_eq!(kitty_cols(b"no image here"), None);
+        assert_eq!(kitty_cols(b"\x1b_Ga=T,f=100,s=400"), None);
+    }
 
     #[test]
     fn inline_lines_never_wrap_past_the_terminal() {

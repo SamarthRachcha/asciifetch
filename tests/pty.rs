@@ -713,7 +713,7 @@ fn chafa_present() -> bool {
 }
 
 #[test]
-fn a_pixels_still_prints_a_kitty_blob_with_info_below() {
+fn a_pixels_still_prints_a_kitty_blob_with_info_beside() {
     if !chafa_present() {
         eprintln!("skipping pixels still test: chafa is not on PATH");
         return;
@@ -751,8 +751,47 @@ fn a_pixels_still_prints_a_kitty_blob_with_info_below() {
         String::from_utf8_lossy(&bytes)
     );
     assert!(
+        contains(&bytes, b"\x1b[1;43HFAKE_OS"),
+        "info is not beside the image:\n{}",
+        String::from_utf8_lossy(&bytes)
+    );
+}
+
+#[test]
+fn a_pixels_still_with_a_wide_image_puts_info_below() {
+    if !chafa_present() {
+        eprintln!("skipping pixels wide-still test: chafa is not on PATH");
+        return;
+    }
+    let h = Harness::new();
+    let dir = tempfile::tempdir().unwrap();
+    let png = dir.path().join("wide.png");
+    let status = Command::new("ffmpeg")
+        .args([
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc=size=64x48",
+            "-vframes",
+            "1",
+            "-y",
+        ])
+        .arg(&png)
+        .status()
+        .expect("run ffmpeg");
+    assert!(status.success(), "ffmpeg failed to build the still");
+    let line = format!(
+        "{} {} --pixels -W 76",
+        quote(BIN),
+        quote(&png.to_string_lossy())
+    );
+    let (bytes, status) = h.run_line(&line, Duration::from_millis(400));
+    assert_eq!(status.code(), Some(0));
+    assert!(
         contains(&bytes, b"\x1b\\\nFAKE_OS"),
-        "info is not below the image:\n{}",
+        "info is not below the wide image:\n{}",
         String::from_utf8_lossy(&bytes)
     );
 }
@@ -778,8 +817,8 @@ fn a_pixels_full_run_plays_and_restores() {
         String::from_utf8_lossy(&bytes)
     );
     assert!(
-        contains(&bytes, b"\x1b\\\nFAKE_OS"),
-        "info is not below the image:\n{}",
+        contains(&bytes, b"\x1b[1;43HFAKE_OS"),
+        "info is not beside the image:\n{}",
         String::from_utf8_lossy(&bytes)
     );
     assert!(
