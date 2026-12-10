@@ -15,10 +15,11 @@ $ asciifetch clip.mp4 --pixels --full    # the video, as pixels (Ghostty)
 $ asciifetch photo.png --pixels           # the photo itself (stills print once)
 ```
 
-The chosen mechanism (see Approaches, as pivoted by the spike) is
-kitty-graphics output produced by the optional `chafa` binary, played
-back and cached by asciifetch exactly like the existing symbol/chafa
-paths. The user's daily terminal is **Ghostty**; other kitty-graphics
+The chosen mechanism (see Approaches, as pivoted by the spike and by
+manual verification) is kitty-graphics PNG transmission encoded by
+asciifetch itself from the ffmpeg-extracted PNGs, cached and played back
+exactly like the existing symbol frames. No chafa is needed for this
+mode. The user's daily terminal is **Ghostty**; other kitty-graphics
 terminals (kitty, wezterm) are best-effort.
 
 "1:1" in the original request meant *unaltered*, not a square aspect:
@@ -28,7 +29,7 @@ resolution.
 
 ## Goals
 
-- `--pixels` renders frames as chafa kitty-graphics blobs and plays them back as
+- `--pixels` renders frames as kitty-graphics PNG transmissions and plays them back as
   images in still and `--full` modes, in Ghostty.
 - The whole frame is shown: aspect preserved, fit into the cell box
   (width from `-W`/terminal like today; height from the same budgets the
@@ -36,9 +37,10 @@ resolution.
 - Frames go through the existing pipeline: ffmpeg extraction, per-frame
   render, cache on disk, replay. A cached pixels run replays without
   re-rendering.
-- chafa stays opt-in: only `--pixels` (and the existing symbol-chafa paths)
-  require it. Missing chafa → exit 1 with the install hint, before probe,
-  cache lookup, or painting — never stale frames.
+- chafa stays opt-in for the symbol paths only; `--pixels` needs no
+  chafa (encoded in-process). Missing chafa on a symbol-chafa request →
+  exit 1 with the install hint, before probe, cache lookup, or painting
+  — never stale frames.
 - Exit codes follow the existing split: 2 for usage/conflicts, 1 for
   tool/render/environment failures.
 - README documents the flag, Ghostty/pixels requirements, mode scope, and
@@ -66,26 +68,27 @@ resolution.
 
 ## Anti-goals
 
-- No new Rust crates. Pixels encoding stays inside chafa; asciifetch gains
-  no image codec.
+- No new Rust crates. Pixels encoding is a small in-process base64
+  chunker over ffmpeg's PNG bytes; no image codec.
 - The default path must not change: no flags → byte-identical frames and
   behaviour, golden test still pins it.
-- No silent fallback: `--pixels` in an unsupported mode or without chafa
-  fails loudly (exit 2 / exit 1), never degrades to glyph art.
+- No silent fallback: `--pixels` in an unsupported mode fails loudly
+  (exit 2), never degrades to glyph art.
 
 ## Constraints
 
 - Existing deps and tools only: ffmpeg/ffprobe extraction (unchanged),
-  chafa (already optional), rayon's parallel per-frame render.
+  chafa (already optional, symbol paths only), rayon's parallel per-frame render.
 - Cache discipline unchanged: fingerprint + tool versions form the key;
   manifest schema stays 1, `converter` field stores the active renderer's
-  version (chafa's, for pixels).
-- Graphics frame files are escape blobs, not lines of text. Chafa 1.18.3
-  emits one blob per frame: `ESC[?25l` (hide cursor), kitty APC image
-  (`a=T,f=32,s={W},v={H},c={cols},r={rows}`, base64 RGBA chunks, `ESC \` ST),
-  `ESC[?25h` (show cursor), trailing newline. Playback treats the blob as
-  one opaque frame and never splits it into lines. The spike verified the
-  cursor lands below the image in Ghostty, so info follows naturally.
+  version (the pixels encoder tag for pixels).
+- Graphics frame files are escape blobs, not lines of text. Asciifetch
+  emits one blob per frame: kitty APC image (`a=T,f=100,s={W},v={H},
+  c={cols},r={rows},q=2`, base64 PNG chunks of ≤4096 chars, `ESC \` ST),
+  trailing newline, no hide/show cursor (asciifetch owns cursor state).
+  Playback treats the blob as one opaque frame and never splits it into
+  lines. The spike verified the cursor lands below the image in
+  Ghostty, so the below-placement fallback follows naturally.
 - Pixel size is part of render identity: the same cell box at a different
   font size/zoom is a different image. The fingerprint must include the
   pixel box (and the cell-pixel fallback actually used).
@@ -125,7 +128,7 @@ second target terminal actually demands it.
 
 ### CLI surface
 
-- `--pixels` (bool). Implies the chafa pixels renderer.
+- `--pixels` (bool). Selects the in-process pixels renderer.
 - Conflicts (exit 2, clap): `--chars`, `-m/--map`, `--symbols`, `-b/--braille`.
   `--renderer converter` + `--pixels` → exit 2 from renderer resolution,
   same pattern as today's symbol conflicts. `--renderer chafa` +
@@ -136,7 +139,7 @@ second target terminal actually demands it.
   *Builder's call, from review:* animated-vs-still is only known after
   `probe`, so this check lands after probe, beside the existing
   `--no-cache` mode check and before any `--clear-cache` side effects.
-  Exit-code precedence is therefore: chafa preflight (1, before probe) →
+  Exit-code precedence is therefore: symbol-chafa preflight (1, before probe) →
   probe failure (1) → pixels mode rejection (2). `--no-cache` rules unchanged.
 
 ### Renderer resolution and preflight (`main::run`)
@@ -145,10 +148,10 @@ One `Renderer::Pixels` variant alongside `Converter` / `Chafa{symbols}`.
 Resolution mirrors `resolve_renderer`: pixels requested → `Pixels` (after
 the conflict checks above); a ramp/braille/symbols request → today's
 resolutions unchanged. Preflight mirrors symbol chafa: if the resolved
-renderer needs chafa (`Chafa` or `Pixels`) and `backend::which("chafa")`
-is `None`, print the install hint and exit 1 **before** `probe`, cache
-lookup, or paint. The hint text grows to mention `--pixels`:
-`chafa is required for --symbols/--renderer chafa/--pixels (install chafa, or drop the flag)`.
+renderer is `Chafa` and `backend::which("chafa")` is `None`, print the
+install hint and exit 1 **before** `probe`, cache lookup, or paint.
+(`Pixels` is encoded in-process and needs no chafa.)
+`chafa is required for --symbols/--renderer chafa (install chafa, or drop the flag)`.
 
 ### Frame extraction: pixels, not cells-per-column
 
@@ -171,46 +174,42 @@ needs the terminal's real pixels:
   so there is zero distortion.) This replaces today's width-only scale
   for the pixels renderer. Non-pixels paths are untouched.
 
-### chafa invocation (per PNG frame)
+### Pixels encoding (per PNG frame)
 
-Frame path first is *not* required by chafa (unlike the verified symbol
-invocation shape); keep a pinned, testable argv:
-
-```
-chafa <frame.png> -f kitty -O 0 --probe off --animate off --relative off
-      --polite on --margin-bottom 0 --margin-right 0
-      --size {cols}x{rows} --view-size {cols}x{rows} --scale max
-```
-
-Pixel determinism (spike-verified): chafa takes its cell pixel size from
-a tty on stdin or stdout (both verified), falling back to 10×20 off-tty.
-asciifetch spawns chafa with stdin = `/dev/tty` when it can be opened
-(else null), so chafa sees the real terminal's pixel winsize; the
-exact-box padded PNG makes the emitted `s={px_w},v={px_h}` match the
-fingerprint's pixel box. The unit test pins the full argv and an
-end-to-end test asserts the emitted dimensions fit the requested pixel
-box. `--polite on` keeps chafa's hide/show cursor pair; asciifetch's own
-cursor handling stays authoritative outside playback.
+No subprocess: asciifetch base64-chunks the padded PNG's own bytes into
+one kitty transmission (`a=T,f=100,s={px_w},v={px_h},c={cols},r={rows},q=2`,
+4096-char chunks, `m=1`/`m=0`, ST, trailing newline). This replaced the
+spike's chafa kitty encode after manual verification showed chafa's raw
+RGBA payloads (~1 MB/frame, 323 MB per loop on the test clip) made
+rendering and playback crawl, where PNG transmit is ~8× smaller
+(41 MB/loop measured; first frame 3.0 s → 2.2 s, ffmpeg extraction is
+the remaining floor). The exact-box padded PNG makes the emitted
+`s={px_w},v={px_h}` match the fingerprint's pixel box by construction;
+unit tests pin the header/chunking/base64 and an end-to-end test asserts
+the emitted dimensions equal the requested pixel box.
 
 ### Cache fingerprint and manifest
 
 Base stays `asciifetch-render-v2`; pixels appends
-`renderer=pixels;size={cols}x{rows};px={px_w}x{px_h}`. `manifest.converter`
-stores chafa's version banner (active renderer), `tool_versions(&Renderer::Pixels)`
-returns chafa + ffmpeg with the install-hint wrapping. Symbol and
+`renderer=pixels;enc=png1;size={cols}x{rows};px={px_w}x{px_h}`. `manifest.converter`
+stores the pixels encoder tag (`asciifetch-kitty-png-1`),
+`tool_versions(&Renderer::Pixels)` returns that tag + ffmpeg's version.
+Symbol and
 converter entries are unaffected.
 
 ### Playback
 
 - Forced compat backend whenever the renderer is pixels (native
   fastfetch-anim cannot consume pixels blobs).
-- Still: print the blob, then the info lines *below* the image (no
-  side-by-side composition — text appended to a graphics blob would land
-  at a terminal-defined cursor position).
+- Still: print the blob, then the info *beside* the image when it fits
+  (absolute cursor positioning per line; `img_cols + gap + min-info ≤
+  term cols`), else below it. Text appended to a graphics blob without
+  repositioning would land at a terminal-defined cursor position, so
+  the beside path never relies on flow.
 - `--full` animated: repaint in place — `compose_ready` (home + clear)
-  already runs every tick, so: clear, print blob, print info below
-  (refreshed at the existing info interval). `--no-fetch` suppresses the
-  below-image info as today.
+  already runs every tick, so: clear, print blob, place info beside
+  (refreshed at the existing info interval) or below per the same fit
+  rule. `--no-fetch` suppresses info as today.
 - Spike-confirmed cursor behaviour: after blob + trailing newline the
   Ghostty cursor sits below the image, so no CUP-down row math is needed
   in v1. (If a future chafa/terminal stops doing that, the `r=` cell
@@ -248,23 +247,23 @@ Resolved during implementation, in this order:
 
 ## Testing
 
-- Unit: pixels argv exact-match; fingerprint distinguishes pixels/px size;
-  `resolve_renderer` pixels combinations incl. converter conflict;
-  raster-header parsing; ffmpeg args carry the pixel box.
-- Render (gated on chafa presence, like today's chafa tests): a 64×48
-  PNG renders a blob starting `ESC[?25l ESC P`, containing raster
-  attributes within the requested pixel box, exactly one trailing
-  newline, no `\n` inside the DCS.
+- Unit: pixels header/chunking/base64 exact; fingerprint distinguishes
+  pixels/px size/encoder version; `resolve_renderer` pixels combinations
+  incl. converter conflict; ffmpeg args carry the pixel box + pad.
+- Render (in-process encoder, no chafa gate): 64×48 and 48×64 PNGs render
+  blobs starting `ESC _G a=T,f=100` with `s`/`v` equal to the requested
+  pixel box, exactly one trailing newline, no `\n` inside the APC.
 - CLI (exit codes): `--pixels --chars kanji` → 2; `--pixels -m x` → 2;
   `--pixels --renderer converter` → 2; `--pixels` on an animated fixture
   without `--full` → 2. The mode rejection runs after probe, so its test
   needs a probeable animated fixture (the repo's `example.mp4` or the pty
   harness's generated GIF) — builder's choice; the flag-conflict tests
   stay hermetic with a nonexistent path as today.
-- PTY: `--pixels` still contains a DCS intro in captured output; a short
-  `--full --loop 1` pixels run exits 0; `PATH` without chafa +
-  `--pixels --full` exits 1 with the hint (existing preflight test shape).
-  The pty cannot render pixels — bytes only; pixels are the spike's job.
+- PTY: `--pixels` still contains a kitty APC intro in captured output
+  with info beside the image (below when the image is wide); a short
+  `--full --loop 1` pixels run exits 0 with cursor restored; `--pixels`
+  works with ffmpeg/ffprobe but no chafa on PATH. The pty cannot render
+  kitty graphics — bytes only; pixels are the manual check's job.
 - Gates per task: `cargo fmt --check`, full `cargo test`,
   `cargo clippy --all-targets -- -D warnings`.
 - Manual (plan's final task): release binary in Ghostty — still image,
@@ -295,3 +294,11 @@ Run in the user's Ghostty (direct, not tmux) with chafa 1.18.3:
   cache cost for v1.
 - **tmux: not tested in spike.** Task 5's manual verification owns it
   (expect `allow-passthrough` may be required).
+- **Manual verification amendment (2026-12-10):** user tested chafa-kitty
+  build in Ghostty + kitty: renders everywhere, but slow (raw RGBA
+  ~1 MB/frame; 323 MB/loop measured) and info below a full-height image
+  scrolls/misplaces. Ruled: direct PNG transmit (`f=100`, in-process
+  encoder — payload 41 MB/loop, first frame 2.2 s) and info beside the
+  image when it fits (absolute positioning), below otherwise. Sections
+  above amended accordingly; Approach B's chafa encode is superseded
+  for pixels (symbol chafa unchanged).
