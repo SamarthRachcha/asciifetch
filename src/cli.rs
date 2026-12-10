@@ -88,6 +88,10 @@ pub struct Args {
     )]
     pub symbols: Option<String>,
 
+    /// Show the media itself as real pixels (kitty graphics via chafa)
+    #[arg(long, conflicts_with_all = ["map", "chars", "symbols", "braille"])]
+    pub pixels: bool,
+
     /// System-info refresh period in milliseconds
     #[arg(long = "info-interval", value_name = "MS", default_value_t = 1000)]
     pub info_interval_ms: u32,
@@ -350,6 +354,22 @@ mod tests {
             &["--symbols", "block", "--chars", "kanji"][..],
             &["--symbols", "block", "-m", " .#"][..],
             &["--symbols", "block", "-b"][..],
+        ] {
+            let mut argv = vec!["asciifetch", "in.mp4"];
+            argv.extend(extra);
+            assert!(Args::try_parse_from(argv).is_err(), "{extra:?}");
+        }
+    }
+
+    #[test]
+    fn pixels_parses_and_conflicts_with_ramps_and_braille() {
+        let args = Args::try_parse_from(["asciifetch", "in.mp4", "--pixels"]).unwrap();
+        assert!(args.pixels);
+        for extra in [
+            &["--pixels", "--chars", "kanji"][..],
+            &["--pixels", "-m", " .#"][..],
+            &["--pixels", "--symbols", "block"][..],
+            &["--pixels", "-b"][..],
         ] {
             let mut argv = vec!["asciifetch", "in.mp4"];
             argv.extend(extra);

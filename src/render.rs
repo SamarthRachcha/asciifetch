@@ -33,7 +33,7 @@ const MANIFEST_FILE: &str = "manifest.json";
 /// Shared by the early `main::run` preflight and the mid-run version lookup so
 /// the two failure paths cannot drift.
 pub const CHAFA_HINT: &str =
-    "chafa is required for --symbols/--renderer chafa (install chafa, or drop the flag)";
+    "chafa is required for --symbols/--renderer chafa/--pixels (install chafa, or drop the flag)";
 
 /// Which frame renderer the user asked for on the command line.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
@@ -51,6 +51,8 @@ pub enum Renderer {
         symbols: Option<String>,
         color: bool,
     },
+    /// Real-pixel frames via chafa's kitty-graphics format (`--pixels`).
+    Pixels,
 }
 
 impl Renderer {
@@ -58,7 +60,7 @@ impl Renderer {
     pub fn program(&self) -> &'static str {
         match self {
             Renderer::Converter => "ascii-image-converter",
-            Renderer::Chafa { .. } => "chafa",
+            Renderer::Chafa { .. } | Renderer::Pixels => "chafa",
         }
     }
 
@@ -66,7 +68,7 @@ impl Renderer {
     pub fn version_args(&self) -> &'static [&'static str] {
         match self {
             Renderer::Converter => &["--version"],
-            Renderer::Chafa { .. } => &["--version"],
+            Renderer::Chafa { .. } | Renderer::Pixels => &["--version"],
         }
     }
 }
@@ -82,7 +84,23 @@ pub fn resolve_renderer(
     has_ramp: bool,
     braille: bool,
     grayscale: bool,
+    pixels: bool,
 ) -> Result<Renderer, String> {
+    if pixels && matches!(choice, RendererChoice::Converter) {
+        return Err(
+            "--pixels needs the chafa renderer; drop --renderer converter or use --renderer chafa"
+                .to_string(),
+        );
+    }
+    if pixels && (has_ramp || braille || symbols.is_some()) {
+        return Err(
+            "--renderer chafa cannot be combined with --chars/--map; use --symbols, or drop --renderer chafa"
+                .to_string(),
+        );
+    }
+    if pixels {
+        return Ok(Renderer::Pixels);
+    }
     let wants_chafa = matches!(choice, RendererChoice::Chafa)
         || (matches!(choice, RendererChoice::Auto) && symbols.is_some());
     if has_ramp && wants_chafa {
@@ -160,6 +178,7 @@ impl RenderOptions {
         let color = self.color && !self.grayscale && !self.braille && self.map.is_none();
         let renderer = match &self.renderer {
             Renderer::Converter => "renderer=converter".to_string(),
+            Renderer::Pixels => "renderer=pixels".to_string(),
             Renderer::Chafa { symbols, color } => {
                 let (width, height, _) = chafa_size(self);
                 let symbols = match symbols {
@@ -426,7 +445,8 @@ pub fn render_into(
             let program = opts.renderer.program();
             let args = match opts.renderer {
                 Renderer::Converter => converter_args(png, opts),
-                Renderer::Chafa { .. } => chafa_args(png, opts),
+                // Task 3 replaces this placeholder with pixels_args.
+                Renderer::Chafa { .. } | Renderer::Pixels => chafa_args(png, opts),
             };
             let output = Command::new(program)
                 .args(&args)
@@ -525,7 +545,7 @@ pub(crate) fn tool_versions(renderer: &Renderer) -> Result<(String, String)> {
 /// Install hint for a renderer that could not be started.
 fn renderer_hint(renderer: &Renderer) -> String {
     match renderer {
-        Renderer::Chafa { .. } => CHAFA_HINT.to_string(),
+        Renderer::Chafa { .. } | Renderer::Pixels => CHAFA_HINT.to_string(),
         Renderer::Converter => "ascii-image-converter is required for rendering".to_string(),
     }
 }
@@ -934,46 +954,55 @@ mod tests {
     #[test]
     fn renderer_resolution_follows_the_flags() {
         assert_eq!(
-            resolve_renderer(RendererChoice::Auto, None, false, false, false).unwrap(),
+            resolve_renderer(RendererChoice::Auto, None, false, false, false, false).unwrap(),
             Renderer::Converter
         );
         assert_eq!(
-            resolve_renderer(RendererChoice::Auto, Some("block"), false, false, false).unwrap(),
+            resolve_renderer(
+                RendererChoice::Auto,
+                Some("block"),
+                false,
+                false,
+                false,
+                false
+            )
+            .unwrap(),
             Renderer::Chafa {
                 symbols: Some("block".into()),
                 color: true
             }
         );
         assert_eq!(
-            resolve_renderer(RendererChoice::Chafa, None, false, false, false).unwrap(),
+            resolve_renderer(RendererChoice::Chafa, None, false, false, false, false).unwrap(),
             Renderer::Chafa {
                 symbols: None,
                 color: true
             }
         );
         assert_eq!(
-            resolve_renderer(RendererChoice::Chafa, None, false, true, false).unwrap(),
+            resolve_renderer(RendererChoice::Chafa, None, false, true, false, false).unwrap(),
             Renderer::Chafa {
                 symbols: Some("braille".into()),
                 color: false
             }
         );
         assert_eq!(
-            resolve_renderer(RendererChoice::Chafa, None, false, false, true).unwrap(),
+            resolve_renderer(RendererChoice::Chafa, None, false, false, true, false).unwrap(),
             Renderer::Chafa {
                 symbols: None,
                 color: false
             }
         );
         assert_eq!(
-            resolve_renderer(RendererChoice::Converter, None, false, false, false).unwrap(),
+            resolve_renderer(RendererChoice::Converter, None, false, false, false, false).unwrap(),
             Renderer::Converter
         );
     }
 
     #[test]
     fn renderer_resolution_rejects_ramp_and_converter_conflicts() {
-        let ramp = resolve_renderer(RendererChoice::Chafa, None, true, false, false).unwrap_err();
+        let ramp =
+            resolve_renderer(RendererChoice::Chafa, None, true, false, false, false).unwrap_err();
         assert!(ramp.contains("--chars"), "{ramp}");
         assert!(ramp.contains("--symbols"), "{ramp}");
 
@@ -983,13 +1012,40 @@ mod tests {
             false,
             false,
             false,
+            false,
         )
         .unwrap_err();
         assert!(converter.contains("--renderer"), "{converter}");
 
-        let auto =
-            resolve_renderer(RendererChoice::Auto, Some("block"), true, false, false).unwrap_err();
+        let auto = resolve_renderer(
+            RendererChoice::Auto,
+            Some("block"),
+            true,
+            false,
+            false,
+            false,
+        )
+        .unwrap_err();
         assert!(auto.contains("--chars"), "{auto}");
+    }
+
+    #[test]
+    fn renderer_resolution_handles_pixels() {
+        assert_eq!(
+            resolve_renderer(RendererChoice::Auto, None, false, false, false, true).unwrap(),
+            Renderer::Pixels
+        );
+        assert_eq!(
+            resolve_renderer(RendererChoice::Chafa, None, false, false, false, true).unwrap(),
+            Renderer::Pixels
+        );
+        let converter =
+            resolve_renderer(RendererChoice::Converter, None, false, false, false, true)
+                .unwrap_err();
+        assert!(converter.contains("--pixels"), "{converter}");
+        let ramp =
+            resolve_renderer(RendererChoice::Auto, None, true, false, false, true).unwrap_err();
+        assert!(ramp.contains("--chars"), "{ramp}");
     }
 
     #[test]

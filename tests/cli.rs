@@ -47,6 +47,7 @@ fn help_lists_every_documented_flag() {
         "--chars <",
         "--renderer <",
         "--symbols <",
+        "--pixels",
     ] {
         assert!(s.contains(flag), "help did not mention `{flag}`:\n{s}");
     }
@@ -170,6 +171,27 @@ fn chafa_flags_conflict_as_documented() {
             String::from_utf8_lossy(&out.stderr)
         );
     }
+}
+
+#[test]
+fn pixels_in_pinned_mode_is_a_usage_error() {
+    // example.mp4 in the repo root is probeable, so this reaches the
+    // post-probe mode check without needing a render.
+    let out = bin().args(["example.mp4", "--pixels"]).output().unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("--pixels"));
+}
+
+#[test]
+fn a_corrupt_input_with_pixels_is_a_probe_error_not_a_mode_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let bad = dir.path().join("bad.mp4");
+    std::fs::write(&bad, b"garbage").unwrap();
+    let out = bin()
+        .args([bad.to_str().unwrap(), "--pixels"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
 }
 
 #[test]

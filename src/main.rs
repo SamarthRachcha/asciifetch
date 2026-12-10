@@ -91,6 +91,7 @@ fn run(mut args: cli::Args) -> anyhow::Result<i32> {
         ramp.is_some(),
         args.braille,
         args.grayscale,
+        args.pixels,
     ) {
         Ok(renderer) => renderer,
         Err(message) => {
@@ -98,7 +99,11 @@ fn run(mut args: cli::Args) -> anyhow::Result<i32> {
             return Ok(2);
         }
     };
-    if matches!(renderer, render::Renderer::Chafa { .. }) && backend::which("chafa").is_none() {
+    if matches!(
+        renderer,
+        render::Renderer::Chafa { .. } | render::Renderer::Pixels
+    ) && backend::which("chafa").is_none()
+    {
         eprintln!("asciifetch: {}", render::CHAFA_HINT);
         return Ok(1);
     }
@@ -112,6 +117,10 @@ fn run(mut args: cli::Args) -> anyhow::Result<i32> {
     let animated = media.kind == MediaKind::Animated;
     let strip_mode = animated && args.strip;
     let pinned = animated && !args.full && !args.strip;
+    if matches!(renderer, render::Renderer::Pixels) && (pinned || strip_mode) {
+        eprintln!("asciifetch: --pixels needs --full (stills print once)");
+        return Ok(2);
+    }
     if (strip_mode || pinned) && args.no_cache {
         eprintln!("asciifetch: --no-cache needs --full");
         return Ok(2);
