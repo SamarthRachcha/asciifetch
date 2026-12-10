@@ -224,6 +224,12 @@ pub fn play_inline(
 
     // A still has nothing to animate; paint it once where the cursor is.
     if manifest.fps <= 0.0 {
+        if opts.pixels {
+            let blob = read_frame_bytes(dir, 0)?;
+            let cols16 = u16::try_from(cols).unwrap_or(u16::MAX);
+            paint_pixels_inline(&blob, info, cols16, 0)?;
+            return Ok(());
+        }
         let art = read_frame(dir, 0)?;
         let lines = compose_inline(&art, info, cols);
         paint_inline(&lines, 0)?;
@@ -257,10 +263,16 @@ pub fn play_inline(
             break;
         };
 
-        let art = read_frame(dir, index)?;
-        let lines = compose_inline(&art, info, cols);
-        paint_inline(&lines, drawn)?;
-        drawn = lines.len();
+        if opts.pixels {
+            let blob = read_frame_bytes(dir, index)?;
+            let cols16 = u16::try_from(cols).unwrap_or(u16::MAX);
+            drawn = paint_pixels_inline(&blob, info, cols16, drawn)?;
+        } else {
+            let art = read_frame(dir, index)?;
+            let lines = compose_inline(&art, info, cols);
+            paint_inline(&lines, drawn)?;
+            drawn = lines.len();
+        }
 
         let spent = iteration_start.elapsed();
         if spent < budget {
@@ -268,7 +280,10 @@ pub fn play_inline(
         }
     }
 
-    finish_inline(drawn > 0)
+    if !opts.pixels {
+        finish_inline(drawn > 0)?;
+    }
+    Ok(())
 }
 
 /// Compose one frame beside the info and clip it to the terminal width.
@@ -348,8 +363,17 @@ fn write_blob(blob: &[u8]) -> anyhow::Result<()> {
 }
 
 /// Cell width declared in a kitty blob's header (`c=`), if present.
-fn kitty_cols(blob: &[u8]) -> Option<u16> {
-    let at = blob.windows(3).position(|w| w == b",c=")? + 3;
+pub(crate) fn kitty_cols(blob: &[u8]) -> Option<u16> {
+    kitty_cell_dim(blob, b",c=")
+}
+
+/// Cell rows declared in a kitty blob's header (`r=`), if present.
+pub(crate) fn kitty_rows(blob: &[u8]) -> Option<u16> {
+    kitty_cell_dim(blob, b",r=")
+}
+
+fn kitty_cell_dim(blob: &[u8], tag: &[u8]) -> Option<u16> {
+    let at = blob.windows(tag.len()).position(|w| w == tag)? + tag.len();
     let mut value: u32 = 0;
     let mut digits = 0;
     for &byte in &blob[at..] {
@@ -362,17 +386,33 @@ fn kitty_cols(blob: &[u8]) -> Option<u16> {
     (digits > 0).then(|| u16::try_from(value).ok())?
 }
 
+/// Rows a pixels frame + info occupy: beside → max(image, info);
+/// below → image + info. Image dims come from the blob header.
+pub(crate) fn pixels_block_height(blob: &[u8], info: &[String], term_cols: u16) -> usize {
+    let img_rows = usize::from(kitty_rows(blob).unwrap_or(1));
+    let img_cols = u32::from(kitty_cols(blob).unwrap_or(0));
+    if beside_fits(img_cols, u32::from(term_cols)) {
+        img_rows.max(info.len())
+    } else {
+        img_rows + info.len()
+    }
+}
+
 /// Positioned, width-clipped info rows for beside-image placement, or
 /// `None` when the image leaves no room (`cols + gap + min-info` must
 /// fit the terminal). Clipping to the remaining columns guarantees a
 /// long fastfetch line can never wrap back over the image.
-fn beside_rows(info: &[String], cols: u32, term_cols: u32) -> Option<Vec<String>> {
+fn beside_fits(cols: u32, term_cols: u32) -> bool {
     const INFO_GAP: u32 = 2;
     const MIN_INFO: u32 = 8;
-    if cols == 0 || cols + INFO_GAP + MIN_INFO > term_cols {
+    cols > 0 && cols + INFO_GAP + MIN_INFO <= term_cols
+}
+
+fn beside_rows(info: &[String], cols: u32, term_cols: u32, row_start: u16) -> Option<Vec<String>> {
+    if !beside_fits(cols, term_cols) {
         return None;
     }
-    let col = cols + INFO_GAP + 1; // 1-based cursor column
+    let col = cols + 2 + 1; // 1-based cursor column (gap = 2)
     let remaining = (term_cols + 1 - col) as usize;
     Some(
         info.iter()
@@ -380,7 +420,7 @@ fn beside_rows(info: &[String], cols: u32, term_cols: u32) -> Option<Vec<String>
             .map(|(index, line)| {
                 format!(
                     "\x1b[{};{col}H{}\x1b[K",
-                    index + 1,
+                    u32::from(row_start) + index as u32,
                     crate::ansi::clip_visible(line, remaining)
                 )
             })
@@ -400,7 +440,7 @@ fn paint_pixels(blob: &[u8], info: &[String], term: &mut Terminal) -> anyhow::Re
         return Ok(());
     }
     let cols = u32::from(kitty_cols(blob).unwrap_or(0));
-    match beside_rows(info, cols, u32::from(term.size().0)) {
+    match beside_rows(info, cols, u32::from(term.size().0), 1) {
         Some(rows) => {
             use std::io::Write;
             let stdout = std::io::stdout();
@@ -413,6 +453,66 @@ fn paint_pixels(blob: &[u8], info: &[String], term: &mut Terminal) -> anyhow::Re
         }
         None => write_lines(info),
     }
+}
+
+/// Paint one pixels frame inline (the play-once fallback), repainting over
+/// the previous block. Ends with the cursor *below* the block at column 1,
+/// so the next repaint moves up `prev_height` rows and the prompt follows
+/// on a fresh line. Returns the block height painted.
+fn paint_pixels_inline(
+    blob: &[u8],
+    info: &[String],
+    term_cols_u16: u16,
+    prev_height: usize,
+) -> anyhow::Result<usize> {
+    use std::io::Write;
+    let height = pixels_block_height(blob, info, term_cols_u16);
+    let img_rows = kitty_rows(blob).map(usize::from).unwrap_or(1);
+    let img_cols = u32::from(kitty_cols(blob).unwrap_or(0));
+    let stdout = std::io::stdout();
+    let mut out = stdout.lock();
+    if prev_height > 0 {
+        write!(out, "\x1b[{prev_height}A\r\x1b[J")?;
+    }
+    out.write_all(blob)?;
+    if !blob.ends_with(b"\n") {
+        out.write_all(b"\n")?;
+    }
+    // Cursor is now below the image: row offset img_rows from the block top.
+    if !info.is_empty() && beside_fits(img_cols, u32::from(term_cols_u16)) {
+        let col = img_cols + 3; // gap 2, 1-based
+        let remaining = (u32::from(term_cols_u16) + 1 - col) as usize;
+        let mut cur = img_rows as i64;
+        for (index, line) in info.iter().enumerate() {
+            let target = index as i64;
+            let delta = cur - target;
+            if delta > 0 {
+                write!(out, "\x1b[{delta}A")?;
+            } else if delta < 0 {
+                write!(out, "\x1b[{}B", -delta)?;
+            }
+            write!(
+                out,
+                "\r\x1b[{col}G{}\x1b[K",
+                crate::ansi::clip_visible(line, remaining)
+            )?;
+            cur = target;
+        }
+        let delta = cur - height as i64;
+        if delta > 0 {
+            write!(out, "\x1b[{delta}A")?;
+        } else if delta < 0 {
+            write!(out, "\x1b[{}B", -delta)?;
+        }
+        out.write_all(b"\r")?;
+    } else {
+        for line in info {
+            out.write_all(line.as_bytes())?;
+            out.write_all(b"\r\n")?;
+        }
+    }
+    out.flush()?;
+    Ok(height)
 }
 
 /// Reprint the last frame after a clean native exit.
@@ -663,7 +763,7 @@ mod tests {
     #[test]
     fn beside_rows_position_and_clip_info_lines() {
         let info = vec!["short".to_string(), "x".repeat(100), "ok".to_string()];
-        let rows = beside_rows(&info, 40, 80).expect("fits beside");
+        let rows = beside_rows(&info, 40, 80, 1).expect("fits beside");
         assert_eq!(rows.len(), 3);
         assert!(rows[0].starts_with("\x1b[1;43Hshort"), "{rows:?}");
         // Long line clipped to the remaining 38 columns (cols 43..=80),
@@ -671,8 +771,26 @@ mod tests {
         assert_eq!(crate::ansi::visible_width(&rows[1]), 38, "{rows:?}");
         assert!(rows[2].starts_with("\x1b[3;43Hok"), "{rows:?}");
         // Too wide: image 76 + gap 2 + min-info 8 > 80 → below fallback.
-        assert!(beside_rows(&info, 76, 80).is_none());
-        assert!(beside_rows(&info, 0, 80).is_none());
+        assert!(beside_rows(&info, 76, 80, 1).is_none());
+        assert!(beside_rows(&info, 0, 80, 1).is_none());
+        // Offset blocks (pinned) start at their own top row.
+        let pinned = beside_rows(&info, 40, 80, 15).expect("fits beside");
+        assert!(pinned[0].starts_with("\x1b[15;43Hshort"), "{pinned:?}");
+        assert!(pinned[2].starts_with("\x1b[17;43Hok"), "{pinned:?}");
+    }
+
+    #[test]
+    fn kitty_rows_and_block_height_follow_the_header() {
+        let blob = b"\x1b_Ga=T,f=100,i=1,p=1,s=400,v=480,c=40,r=24,q=2,m=0;AAAA\x1b\\\n";
+        assert_eq!(kitty_rows(blob), Some(24));
+        assert_eq!(kitty_rows(b"garbage"), None);
+        let info: Vec<String> = (0..5).map(|i| format!("info{i}")).collect();
+        // Beside: block is as tall as the taller of image/info.
+        assert_eq!(pixels_block_height(blob, &info, 80), 24);
+        // Below (image too wide): image rows + info rows.
+        let wide = b"\x1b_Ga=T,f=100,i=1,p=1,s=760,v=480,c=76,r=24,q=2,m=0;AAAA\x1b\\\n";
+        assert_eq!(pixels_block_height(wide, &info, 80), 29);
+        assert_eq!(pixels_block_height(wide, &[], 80), 24);
     }
 
     #[test]
