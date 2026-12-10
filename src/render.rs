@@ -33,7 +33,7 @@ const MANIFEST_FILE: &str = "manifest.json";
 /// Shared by the early `main::run` preflight and the mid-run version lookup so
 /// the two failure paths cannot drift.
 pub const CHAFA_HINT: &str =
-    "chafa is required for --symbols/--renderer chafa/--pixels (install chafa, or drop the flag)";
+    "chafa is required for --symbols/--renderer chafa (install chafa, or drop the flag)";
 
 /// Which frame renderer the user asked for on the command line.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
@@ -183,7 +183,7 @@ impl RenderOptions {
             Renderer::Pixels => {
                 let (cols, rows) = pixels_size(self);
                 format!(
-                    "renderer=pixels;size={cols}x{rows};px={}x{}",
+                    "renderer=pixels;enc=png1;size={cols}x{rows};px={}x{}",
                     u32::from(cols) * u32::from(self.cell_px_w),
                     u32::from(rows) * u32::from(self.cell_px_h),
                 )
@@ -362,33 +362,70 @@ pub fn pixels_size(opts: &RenderOptions) -> (u16, u16) {
 /// The argv is pinned by the spike: chafa canvases whole cells, so the
 /// extracted PNG is transparent-padded to the exact pixel box upstream
 /// (see `ffmpeg_args`) and `--scale max` makes chafa fill the cell view.
-pub fn pixels_args(frame: &Path, opts: &RenderOptions) -> Vec<String> {
-    let (width, height) = pixels_size(opts);
-    vec![
-        frame.to_string_lossy().into_owned(),
-        "-f".into(),
-        "kitty".into(),
-        "-O".into(),
-        "0".into(),
-        "--probe".into(),
-        "off".into(),
-        "--animate".into(),
-        "off".into(),
-        "--relative".into(),
-        "off".into(),
-        "--polite".into(),
-        "on".into(),
-        "--margin-bottom".into(),
-        "0".into(),
-        "--margin-right".into(),
-        "0".into(),
-        "--size".into(),
-        format!("{width}x{height}"),
-        "--view-size".into(),
-        format!("{width}x{height}"),
-        "--scale".into(),
-        "max".into(),
-    ]
+/// Version tag reported for the built-in pixels encoder in cache keys
+/// and manifests. Bump when the emitted blob shape changes.
+pub(crate) const PIXELS_ENCODER_VERSION: &str = "asciifetch-kitty-png-1";
+
+/// One kitty-graphics transmission blob for a padded PNG frame.
+///
+/// Sends the PNG's own bytes (`f=100`) base64-chunked at 4096 chars per
+/// APC escape — ~8× smaller than chafa's raw-RGBA kitty output, which is
+/// what made pixels playback/rendering crawl. The preceding ffmpeg step
+/// pads the PNG to this exact pixel box, so `s`/`v` are the box dims and
+/// `c`/`r` the cell box. Ends with ST + newline (info-below flow).
+pub fn pixels_frame(png: &[u8], opts: &RenderOptions) -> Vec<u8> {
+    let (cols, rows) = pixels_size(opts);
+    let px_w = u32::from(cols) * u32::from(opts.cell_px_w.max(1));
+    let px_h = u32::from(rows) * u32::from(opts.cell_px_h.max(1));
+    let header = format!("\x1b_Ga=T,f=100,s={px_w},v={px_h},c={cols},r={rows},q=2;");
+    let encoded = base64_encode(png);
+    let mut out = Vec::with_capacity(header.len() + encoded.len() + 24);
+    out.extend_from_slice(header.as_bytes());
+    let chunks: Vec<&[u8]> = encoded.as_bytes().chunks(4096).collect();
+    if chunks.is_empty() {
+        out.extend_from_slice(b"m=0;\x1b\\");
+    }
+    for (index, chunk) in chunks.iter().enumerate() {
+        if index > 0 {
+            out.extend_from_slice(b"\x1b_G");
+        }
+        out.extend_from_slice(if index + 1 < chunks.len() {
+            b"m=1;"
+        } else {
+            b"m=0;"
+        });
+        out.extend_from_slice(chunk);
+        out.extend_from_slice(b"\x1b\\");
+    }
+    out.push(b'\n');
+    out
+}
+
+/// Standard base64 with padding (no line wrapping).
+fn base64_encode(data: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
+    for chunk in data.chunks(3) {
+        let b = [
+            chunk[0],
+            *chunk.get(1).unwrap_or(&0),
+            *chunk.get(2).unwrap_or(&0),
+        ];
+        let n = u32::from(b[0]) << 16 | u32::from(b[1]) << 8 | u32::from(b[2]);
+        out.push(ALPHABET[(n >> 18) as usize & 63] as char);
+        out.push(ALPHABET[(n >> 12) as usize & 63] as char);
+        out.push(if chunk.len() > 1 {
+            ALPHABET[(n >> 6) as usize & 63] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            ALPHABET[n as usize & 63] as char
+        } else {
+            '='
+        });
+    }
+    out
 }
 
 /// chafa argv for one PNG frame.
@@ -513,20 +550,21 @@ pub fn render_into(
         .enumerate()
         .map(|(index, png)| {
             let out = frames_dir.join(format!("{:06}.ansi", index + 1));
+            if opts.renderer == Renderer::Pixels {
+                let png_bytes =
+                    fs::read(png).with_context(|| format!("failed to read {}", png.display()))?;
+                let blob = pixels_frame(&png_bytes, opts);
+                fs::write(&out, blob)
+                    .with_context(|| format!("failed to write {}", out.display()))?;
+                return Ok(out);
+            }
             let program = opts.renderer.program();
             let args = match opts.renderer {
                 Renderer::Converter => converter_args(png, opts),
                 Renderer::Chafa { .. } => chafa_args(png, opts),
-                Renderer::Pixels => pixels_args(png, opts),
+                Renderer::Pixels => unreachable!("pixels handled above"),
             };
-            let mut command = Command::new(program);
-            if opts.renderer == Renderer::Pixels {
-                // Chafa takes its cell pixel size from a tty on stdin or
-                // stdout (spike-verified identical); stdout is captured
-                // to the frame file, so offer the controlling terminal.
-                command.stdin(tty_stdin());
-            }
-            let output = command
+            let output = Command::new(program)
                 .args(&args)
                 .output()
                 .with_context(|| format!("failed to run {program} for {}", png.display()))?;
@@ -570,7 +608,7 @@ pub fn render_into(
         cols: opts.cols,
         rows: opts.height_cap.or(opts.rows).unwrap_or(0),
         source: input.to_string_lossy().into_owned(),
-        converter: tool_version(opts.renderer.program(), opts.renderer.version_args())?,
+        converter: renderer_version(&opts.renderer)?,
         ffmpeg: tool_version("ffmpeg", &["-version"])?,
         last_used_unix: SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -584,16 +622,6 @@ pub fn render_into(
         .with_context(|| format!("failed to write {}", manifest_path.display()))?;
 
     Ok(manifest)
-}
-
-/// Standard input backed by the controlling terminal, for chafa's
-/// cell-pixel query in pixels mode. Falls back to null when there is no
-/// controlling terminal (chafa then uses its 10×15 fallback).
-fn tty_stdin() -> std::process::Stdio {
-    match std::fs::File::open("/dev/tty") {
-        Ok(file) => std::process::Stdio::from(file),
-        Err(_) => std::process::Stdio::null(),
-    }
 }
 
 /// PNG paths in `dir`, in unspecified order.
@@ -625,15 +653,27 @@ fn cleanup_pngs(dir: &Path) -> std::io::Result<()> {
 /// by the old one. A missing chafa gets an install hint rather than a bare
 /// spawn error.
 pub(crate) fn tool_versions(renderer: &Renderer) -> Result<(String, String)> {
-    let version = tool_version(renderer.program(), renderer.version_args())
-        .with_context(|| renderer_hint(renderer))?;
-    Ok((version, tool_version("ffmpeg", &["-version"])?))
+    Ok((
+        renderer_version(renderer)?,
+        tool_version("ffmpeg", &["-version"])?,
+    ))
+}
+
+/// The active renderer's version string for cache keys and manifests.
+/// Pixels is encoded in-process, so its "version" is a constant tag.
+fn renderer_version(renderer: &Renderer) -> Result<String> {
+    match renderer {
+        Renderer::Pixels => Ok(PIXELS_ENCODER_VERSION.to_string()),
+        _ => tool_version(renderer.program(), renderer.version_args())
+            .with_context(|| renderer_hint(renderer)),
+    }
 }
 
 /// Install hint for a renderer that could not be started.
 fn renderer_hint(renderer: &Renderer) -> String {
     match renderer {
-        Renderer::Chafa { .. } | Renderer::Pixels => CHAFA_HINT.to_string(),
+        Renderer::Chafa { .. } => CHAFA_HINT.to_string(),
+        Renderer::Pixels => PIXELS_ENCODER_VERSION.to_string(),
         Renderer::Converter => "ascii-image-converter is required for rendering".to_string(),
     }
 }
@@ -1019,41 +1059,43 @@ mod tests {
     }
 
     #[test]
-    fn pixels_args_pin_the_spiked_invocation() {
+    fn pixels_frame_wraps_png_as_one_kitty_transmission() {
         let mut o = opts(40);
         o.max_rows = 24;
         o.cell_px_w = 10;
-        o.cell_px_h = 15;
+        o.cell_px_h = 20;
         o.renderer = Renderer::Pixels;
-        let a = pixels_args(Path::new("/f.png"), &o);
-        assert_eq!(
-            a,
-            [
-                "/f.png",
-                "-f",
-                "kitty",
-                "-O",
-                "0",
-                "--probe",
-                "off",
-                "--animate",
-                "off",
-                "--relative",
-                "off",
-                "--polite",
-                "on",
-                "--margin-bottom",
-                "0",
-                "--margin-right",
-                "0",
-                "--size",
-                "40x24",
-                "--view-size",
-                "40x24",
-                "--scale",
-                "max"
-            ]
+        let blob = pixels_frame(b"hello", &o);
+        assert!(
+            blob.starts_with(b"\x1b_Ga=T,f=100,s=400,v=480,c=40,r=24,q=2;"),
+            "{:?}",
+            String::from_utf8_lossy(&blob[..blob.len().min(60)])
         );
+        assert!(blob.windows(7).any(|w| w == b"aGVsbG8"), "{blob:?}");
+        assert!(blob.windows(4).any(|w| w == b"m=0;"), "{blob:?}");
+        assert!(blob.ends_with(b"aGVsbG8=\x1b\\\n"), "{blob:?}");
+        assert_eq!(blob.iter().filter(|b| **b == b'\n').count(), 1);
+    }
+
+    #[test]
+    fn pixels_frame_chunks_large_payloads() {
+        let mut o = opts(40);
+        o.renderer = Renderer::Pixels;
+        let png = vec![b'A'; 9000];
+        let blob = pixels_frame(&png, &o);
+        let chunks = blob.windows(3).filter(|w| *w == b"\x1b_G").count();
+        assert!(chunks >= 3, "chunks={chunks}");
+        assert!(
+            blob.windows(4).any(|w| w == b"m=1;"),
+            "no continuation chunk"
+        );
+        assert!(blob.windows(4).any(|w| w == b"m=0;"), "no final chunk");
+        assert!(blob.ends_with(b"\x1b\\\n"));
+        assert_eq!(base64_encode(b"hello"), "aGVsbG8=");
+        assert_eq!(base64_encode(b""), "");
+        assert_eq!(base64_encode(b"f"), "Zg==");
+        assert_eq!(base64_encode(b"fo"), "Zm8=");
+        assert_eq!(base64_encode(b"foo"), "Zm9v");
     }
 
     #[test]
@@ -1085,7 +1127,7 @@ mod tests {
         b.cell_px_w = 8;
         assert_ne!(a.fingerprint(), b.fingerprint());
         assert!(
-            a.fingerprint().contains("renderer=pixels"),
+            a.fingerprint().contains("renderer=pixels;enc=png1"),
             "{}",
             a.fingerprint()
         );
@@ -1124,10 +1166,6 @@ mod tests {
     }
 
     fn render_one_pixels_frame(src_w: u32, src_h: u32) -> (Vec<u8>, u32, u32) {
-        if crate::backend::which("chafa").is_none() {
-            eprintln!("skipping pixels render test: chafa is not on PATH");
-            return (Vec::new(), 0, 0);
-        }
         let dir = tempfile::tempdir().unwrap();
         let png = dir.path().join("s.png");
         let size = format!("{src_w}x{src_h}");
@@ -1168,7 +1206,7 @@ mod tests {
         if bytes.is_empty() {
             return;
         }
-        assert!(bytes.starts_with(b"\x1b_Ga=T"), "bad intro");
+        assert!(bytes.starts_with(b"\x1b_Ga=T,f=100"), "bad intro");
         assert_eq!(kitty_dims(&bytes), (box_w, box_h));
         assert_eq!(bytes.iter().filter(|b| **b == b'\n').count(), 1);
         assert_eq!(bytes.last(), Some(&b'\n'));
@@ -1180,7 +1218,7 @@ mod tests {
         if bytes.is_empty() {
             return;
         }
-        assert!(bytes.starts_with(b"\x1b_Ga=T"), "bad intro");
+        assert!(bytes.starts_with(b"\x1b_Ga=T,f=100"), "bad intro");
         assert_eq!(kitty_dims(&bytes), (box_w, box_h));
     }
 
@@ -1195,6 +1233,9 @@ mod tests {
     fn tool_versions_report_the_active_renderer() {
         let (converter, ffmpeg) = tool_versions(&Renderer::Converter).unwrap();
         assert!(!converter.is_empty() && !ffmpeg.is_empty());
+        let (pixels, ffmpeg) = tool_versions(&Renderer::Pixels).unwrap();
+        assert_eq!(pixels, "asciifetch-kitty-png-1");
+        assert!(!ffmpeg.is_empty());
         if crate::backend::which("chafa").is_none() {
             return;
         }

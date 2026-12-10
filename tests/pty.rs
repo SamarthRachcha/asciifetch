@@ -790,23 +790,38 @@ fn a_pixels_full_run_plays_and_restores() {
 }
 
 #[test]
-fn a_pixels_request_without_chafa_exits_one_with_a_hint() {
+fn pixels_needs_no_chafa() {
+    // Pixels frames are encoded in-process (PNG transmit); only the
+    // symbol chafa paths require the binary. Run with a PATH that has
+    // ffmpeg/ffprobe but no chafa.
     let h = Harness::new();
+    let bin_dir = h._root.path().join("bin");
+    std::fs::create_dir_all(&bin_dir).unwrap();
+    for tool in ["ffmpeg", "ffprobe"] {
+        let host = std::env::var_os("PATH")
+            .and_then(|path| {
+                std::env::split_paths(&path)
+                    .map(|dir| dir.join(tool))
+                    .find(|candidate| candidate.is_file())
+            })
+            .unwrap_or_else(|| panic!("{tool} not on PATH"));
+        std::os::unix::fs::symlink(&host, bin_dir.join(tool)).unwrap();
+    }
     let fixture = h.fixture().to_string_lossy();
     let line = format!(
-        "PATH=/nonexistent {} {} --pixels --full",
+        "PATH={} {} {} --pixels --full --loop 1",
+        quote(&bin_dir.to_string_lossy()),
         quote(BIN),
         quote(&fixture)
     );
     let (bytes, status) = h.run_line(&line, Duration::from_millis(300));
     assert_eq!(
         status.code(),
-        Some(1),
-        "missing chafa should be an environment error:\n{}",
+        Some(0),
+        "pixels without chafa should work:\n{}",
         String::from_utf8_lossy(&bytes)
     );
-    let text = String::from_utf8_lossy(&bytes);
-    assert!(text.contains("install chafa"), "no install hint: {text}");
+    assert!(contains(&bytes, b"\x1b_Ga=T,f=100"));
 }
 
 #[test]

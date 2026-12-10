@@ -99,11 +99,7 @@ fn run(mut args: cli::Args) -> anyhow::Result<i32> {
             return Ok(2);
         }
     };
-    if matches!(
-        renderer,
-        render::Renderer::Chafa { .. } | render::Renderer::Pixels
-    ) && backend::which("chafa").is_none()
-    {
+    if matches!(renderer, render::Renderer::Chafa { .. }) && backend::which("chafa").is_none() {
         eprintln!("asciifetch: {}", render::CHAFA_HINT);
         return Ok(1);
     }
