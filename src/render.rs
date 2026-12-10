@@ -183,7 +183,7 @@ impl RenderOptions {
             Renderer::Pixels => {
                 let (cols, rows) = pixels_size(self);
                 format!(
-                    "renderer=pixels;enc=png1;size={cols}x{rows};px={}x{}",
+                    "renderer=pixels;enc=png2;size={cols}x{rows};px={}x{}",
                     u32::from(cols) * u32::from(self.cell_px_w),
                     u32::from(rows) * u32::from(self.cell_px_h),
                 )
@@ -364,7 +364,7 @@ pub fn pixels_size(opts: &RenderOptions) -> (u16, u16) {
 /// (see `ffmpeg_args`) and `--scale max` makes chafa fill the cell view.
 /// Version tag reported for the built-in pixels encoder in cache keys
 /// and manifests. Bump when the emitted blob shape changes.
-pub(crate) const PIXELS_ENCODER_VERSION: &str = "asciifetch-kitty-png-1";
+pub(crate) const PIXELS_ENCODER_VERSION: &str = "asciifetch-kitty-png-2";
 
 /// One kitty-graphics transmission blob for a padded PNG frame.
 ///
@@ -373,29 +373,39 @@ pub(crate) const PIXELS_ENCODER_VERSION: &str = "asciifetch-kitty-png-1";
 /// what made pixels playback/rendering crawl. The preceding ffmpeg step
 /// pads the PNG to this exact pixel box, so `s`/`v` are the box dims and
 /// `c`/`r` the cell box. Ends with ST + newline (info-below flow).
+///
+/// Protocol detail that matters: `m` (more-chunks) is a control
+/// parameter in the comma list *before* the `;`, never payload — putting
+/// it after the `;` corrupts the base64 and terminals silently discard
+/// the image (verified in a real kitty window).
 pub fn pixels_frame(png: &[u8], opts: &RenderOptions) -> Vec<u8> {
     let (cols, rows) = pixels_size(opts);
     let px_w = u32::from(cols) * u32::from(opts.cell_px_w.max(1));
     let px_h = u32::from(rows) * u32::from(opts.cell_px_h.max(1));
-    let header = format!("\x1b_Ga=T,f=100,s={px_w},v={px_h},c={cols},r={rows},q=2;");
     let encoded = base64_encode(png);
-    let mut out = Vec::with_capacity(header.len() + encoded.len() + 24);
-    out.extend_from_slice(header.as_bytes());
     let chunks: Vec<&[u8]> = encoded.as_bytes().chunks(4096).collect();
-    if chunks.is_empty() {
-        out.extend_from_slice(b"m=0;\x1b\\");
-    }
+    let mut out = Vec::with_capacity(encoded.len() + 64);
     for (index, chunk) in chunks.iter().enumerate() {
-        if index > 0 {
-            out.extend_from_slice(b"\x1b_G");
-        }
-        out.extend_from_slice(if index + 1 < chunks.len() {
-            b"m=1;"
+        let more = index + 1 < chunks.len();
+        if index == 0 {
+            out.extend_from_slice(
+                format!(
+                    "\x1b_Ga=T,f=100,s={px_w},v={px_h},c={cols},r={rows},q=2,m={};",
+                    u8::from(more)
+                )
+                .as_bytes(),
+            );
         } else {
-            b"m=0;"
-        });
+            out.extend_from_slice(format!("\x1b_Gm={};", u8::from(more)).as_bytes());
+        }
         out.extend_from_slice(chunk);
         out.extend_from_slice(b"\x1b\\");
+    }
+    if chunks.is_empty() {
+        out.extend_from_slice(
+            format!("\x1b_Ga=T,f=100,s={px_w},v={px_h},c={cols},r={rows},q=2,m=0;\x1b\\")
+                .as_bytes(),
+        );
     }
     out.push(b'\n');
     out
@@ -1067,7 +1077,7 @@ mod tests {
         o.renderer = Renderer::Pixels;
         let blob = pixels_frame(b"hello", &o);
         assert!(
-            blob.starts_with(b"\x1b_Ga=T,f=100,s=400,v=480,c=40,r=24,q=2;"),
+            blob.starts_with(b"\x1b_Ga=T,f=100,s=400,v=480,c=40,r=24,q=2,m=0;"),
             "{:?}",
             String::from_utf8_lossy(&blob[..blob.len().min(60)])
         );
@@ -1127,7 +1137,7 @@ mod tests {
         b.cell_px_w = 8;
         assert_ne!(a.fingerprint(), b.fingerprint());
         assert!(
-            a.fingerprint().contains("renderer=pixels;enc=png1"),
+            a.fingerprint().contains("renderer=pixels;enc=png2"),
             "{}",
             a.fingerprint()
         );
@@ -1234,7 +1244,7 @@ mod tests {
         let (converter, ffmpeg) = tool_versions(&Renderer::Converter).unwrap();
         assert!(!converter.is_empty() && !ffmpeg.is_empty());
         let (pixels, ffmpeg) = tool_versions(&Renderer::Pixels).unwrap();
-        assert_eq!(pixels, "asciifetch-kitty-png-1");
+        assert_eq!(pixels, "asciifetch-kitty-png-2");
         assert!(!ffmpeg.is_empty());
         if crate::backend::which("chafa").is_none() {
             return;
