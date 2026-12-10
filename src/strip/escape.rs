@@ -101,6 +101,50 @@ pub fn pin_frame(rows: u16, top: u16, height: u16, lines: &[&str]) -> Vec<u8> {
 }
 
 /// Park the cursor on the shell's first row, directly below the block.
+/// One pinned repaint of a pixels frame: save the cursor, re-assert the
+/// region below the block, clear every block row, place the blob at the
+/// block's top-left, add the info (beside rows pre-positioned by the
+/// caller, or below lines), and restore the cursor.
+///
+/// The blob reuses image/placement id 1, so the terminal replaces the
+/// previous frame in place; clearing rows only removes stale text.
+pub fn pin_pixels_frame(
+    rows: u16,
+    top: u16,
+    height: u16,
+    blob: &[u8],
+    beside: Option<&[String]>,
+    below: &[String],
+) -> Vec<u8> {
+    let shell_top = (top + height).min(rows);
+    let mut out = Vec::new();
+    out.extend_from_slice(b"\x1b7");
+    out.extend_from_slice(format!("\x1b[{shell_top};{rows}r").as_bytes());
+    for i in 0..height {
+        out.extend_from_slice(format!("\x1b[{};1H\x1b[2K", top + i).as_bytes());
+    }
+    out.extend_from_slice(format!("\x1b[{top};1H").as_bytes());
+    out.extend_from_slice(blob);
+    if !blob.ends_with(b"\n") {
+        out.push(b'\n');
+    }
+    match beside {
+        Some(rows) => {
+            for row in rows {
+                out.extend_from_slice(row.as_bytes());
+            }
+        }
+        None => {
+            for line in below {
+                out.extend_from_slice(line.as_bytes());
+                out.extend_from_slice(b"\r\n");
+            }
+        }
+    }
+    out.extend_from_slice(b"\x1b8");
+    out
+}
+
 pub fn pin_finish(rows: u16, top: u16, height: u16) -> Vec<u8> {
     let shell_top = (top + height).min(rows);
     format!("\x1b[{shell_top};1H").into_bytes()
@@ -160,6 +204,34 @@ mod tests {
     fn a_pinned_preamble_resets_margins_and_maybe_scrolls() {
         assert_eq!(pin_preamble(0), b"\x1b[r".to_vec());
         assert_eq!(pin_preamble(13), b"\x1b[r\x1b[13S".to_vec());
+    }
+
+    #[test]
+    fn a_pinned_pixels_frame_clears_its_rows_paints_the_blob_and_restores() {
+        let beside = ["\x1b[3;9HINFO\x1b[K".to_string()];
+        let bytes = pin_pixels_frame(24, 3, 2, b"BLOB\n", Some(&beside), &[]);
+        assert_eq!(
+            bytes,
+            b"\x1b7\x1b[5;24r\
+              \x1b[3;1H\x1b[2K\x1b[4;1H\x1b[2K\
+              \x1b[3;1HBLOB\n\
+              \x1b[3;9HINFO\x1b[K\
+              \x1b8"
+                .to_vec()
+        );
+        let below = pin_pixels_frame(
+            24,
+            3,
+            4,
+            b"BLOB\n",
+            None,
+            &["L1".to_string(), "L2".to_string()],
+        );
+        assert!(
+            below.windows(11).any(|w| w == b"BLOB\nL1\r\nL2"),
+            "{below:?}"
+        );
+        assert!(below.ends_with(b"\x1b8"));
     }
 
     #[test]

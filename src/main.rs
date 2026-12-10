@@ -113,8 +113,8 @@ fn run(mut args: cli::Args) -> anyhow::Result<i32> {
     let animated = media.kind == MediaKind::Animated;
     let strip_mode = animated && args.strip;
     let pinned = animated && !args.full && !args.strip;
-    if matches!(renderer, render::Renderer::Pixels) && (pinned || strip_mode) {
-        eprintln!("asciifetch: --pixels needs --full (stills print once)");
+    if matches!(renderer, render::Renderer::Pixels) && strip_mode {
+        eprintln!("asciifetch: --pixels needs --full in strip mode (pinned and stills work)");
         return Ok(2);
     }
     if (strip_mode || pinned) && args.no_cache {

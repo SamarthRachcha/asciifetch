@@ -55,6 +55,8 @@ pub struct Args {
     pub shell_pgrp: i32,
     pub loops: u32,
     pub registry: PathBuf,
+    /// Frames are kitty-graphics pixel blobs, not text lines.
+    pub pixels: bool,
 }
 
 fn number<T>(value: &OsStr, what: &str) -> anyhow::Result<T>
@@ -70,7 +72,12 @@ where
 }
 
 /// Parse the positional painter arguments (without the `__painter` marker).
+/// A 13th argument (`1`/`0`) marks pixels frames; 12-argument argv from
+/// older parents still parses (pixels = false).
 pub fn parse(argv: &[OsString]) -> anyhow::Result<Args> {
+    if argv.len() != 12 && argv.len() != 13 {
+        bail!("the painter expects 12 or 13 positional arguments");
+    }
     let [
         geometry,
         entry,
@@ -84,7 +91,7 @@ pub fn parse(argv: &[OsString]) -> anyhow::Result<Args> {
         shell_pgrp,
         loops,
         registry,
-    ] = argv
+    ] = &argv[..12]
     else {
         bail!("the painter expects 12 positional arguments");
     };
@@ -112,6 +119,10 @@ pub fn parse(argv: &[OsString]) -> anyhow::Result<Args> {
         shell_pgrp: number(shell_pgrp, "shell_pgrp")?,
         loops: number(loops, "loops")?,
         registry: PathBuf::from(registry),
+        pixels: match argv.get(12) {
+            None => false,
+            Some(value) => number::<u8>(value, "pixels")? != 0,
+        },
     })
 }
 
@@ -123,6 +134,7 @@ pub struct LoadArgs<'a> {
     pub geometry: Geometry,
     pub rows: u16,
     pub cols: u16,
+    pub pixels: bool,
     pub start_pgrp: i32,
     pub shell_pgrp: i32,
     pub loops: u32,
@@ -146,6 +158,11 @@ pub struct Painter {
     /// adopting the first group that takes the tty from the parent.
     shell_pgrp: i32,
     loops: u32,
+    pixels: bool,
+    /// Art block size at load, for re-laying-out a Bottom strip when the
+    /// terminal size is adopted at startup.
+    block_rows: u16,
+    block_cols: u16,
     layout: geometry::Layout,
     last_index: Option<u64>,
     /// Milliseconds spent active. Time spent paused is excluded so a command
@@ -174,6 +191,12 @@ impl Painter {
         let first = std::fs::read(frames::frame_path(entry, 0))?;
         let lines = frames::split_lines(&String::from_utf8_lossy(&first));
         let art_rows = u16::try_from(lines.len()).unwrap_or(u16::MAX);
+        // Pixels frames are one-line blobs; their height is the header's r=.
+        let art_rows = if args.pixels {
+            crate::backend::kitty_rows(&first).unwrap_or(art_rows)
+        } else {
+            art_rows
+        };
 
         let info = read_info(args.info);
         let info_rows = u16::try_from(info.len()).unwrap_or(u16::MAX);
@@ -219,6 +242,9 @@ impl Painter {
             start_pgrp: args.start_pgrp,
             shell_pgrp: args.shell_pgrp,
             loops: args.loops,
+            pixels: args.pixels,
+            block_rows,
+            block_cols,
             layout: match args.geometry {
                 Geometry::Bottom { strip } => {
                     geometry::layout(strip, args.cols, block_rows, block_cols)
@@ -230,6 +256,34 @@ impl Painter {
             last_now_ms: 0,
             paused: false,
         })
+    }
+
+    /// Adopt a terminal size reported before the first paint.
+    ///
+    /// A freshly opened window can still be resizing when the parent
+    /// queries its size; the painter then sees a different size on its
+    /// first tick and would exit before painting anything (the parent
+    /// reports that as "the painter exited immediately"). Adopting is
+    /// only safe before the first paint and only when the block still
+    /// fits the new size; any later resize ends the painter as before.
+    fn adopt_startup_size(&mut self, size: (u16, u16)) -> bool {
+        if self.last_index.is_some() {
+            return false;
+        }
+        let (rows, cols) = size;
+        let fits = match self.geometry {
+            Geometry::Bottom { strip } => strip <= rows,
+            Geometry::Pin { top, height } => top + height <= rows,
+        };
+        if !fits {
+            return false;
+        }
+        self.rows = rows;
+        self.cols = cols;
+        if let Geometry::Bottom { strip } = self.geometry {
+            self.layout = geometry::layout(strip, cols, self.block_rows, self.block_cols);
+        }
+        true
     }
 
     /// Decide what to do at `now_ms`, given the tty's foreground group and size.
@@ -313,6 +367,32 @@ impl Painter {
     fn frame_bytes(&self, index: u64) -> anyhow::Result<Vec<u8>> {
         let frame = (index % u64::from(self.frame_count)) as u32;
         let bytes = std::fs::read(frames::frame_path(&self.entry, frame))?;
+        if self.pixels {
+            if let Geometry::Pin { top, height } = self.geometry {
+                let img_cols =
+                    u32::from(crate::backend::kitty_cols(&bytes).unwrap_or(self.art_width));
+                let beside =
+                    crate::backend::beside_rows(&self.info, img_cols, u32::from(self.cols), top);
+                let img_rows = usize::from(crate::backend::kitty_rows(&bytes).unwrap_or(1));
+                let below: Vec<String> = if beside.is_none() {
+                    self.info
+                        .iter()
+                        .take(usize::from(height).saturating_sub(img_rows))
+                        .cloned()
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                return Ok(escape::pin_pixels_frame(
+                    self.rows,
+                    top,
+                    height,
+                    &bytes,
+                    beside.as_deref(),
+                    &below,
+                ));
+            }
+        }
         let lines = frames::split_lines(&String::from_utf8_lossy(&bytes));
         let composed = self.composed(&lines);
         let width = usize::from(self.cols.saturating_sub(self.layout.left));
@@ -378,12 +458,13 @@ pub fn run(args: Args) -> anyhow::Result<i32> {
         geometry: args.geometry,
         rows: args.rows,
         cols: args.cols,
+        pixels: args.pixels,
         start_pgrp: args.start_pgrp,
         shell_pgrp: args.shell_pgrp,
         loops: args.loops,
     })?;
     let start = Instant::now();
-    let expected = (args.rows, args.cols);
+    let mut expected = (args.rows, args.cols);
     let mut resized = false;
     let stdout = io::stdout();
 
@@ -399,7 +480,11 @@ pub fn run(args: Args) -> anyhow::Result<i32> {
         };
         let size = (rows, cols);
         if size != expected {
-            resized = true;
+            if painter.adopt_startup_size(size) {
+                expected = size;
+            } else {
+                resized = true;
+            }
         }
         let now_ms = start.elapsed().as_millis() as u64;
         for action in painter.tick(now_ms, pgrp, size) {
@@ -465,6 +550,7 @@ mod tests {
             geometry,
             rows,
             cols,
+            pixels: false,
             start_pgrp,
             shell_pgrp,
             loops,
@@ -483,6 +569,7 @@ mod tests {
             geometry: Geometry::Bottom { strip: 2 },
             rows: 24,
             cols: 80,
+            pixels: false,
             start_pgrp: 100,
             shell_pgrp: 0,
             loops: 0,
@@ -660,6 +747,23 @@ mod tests {
     }
 
     #[test]
+    fn a_startup_resize_is_adopted_before_the_first_paint() {
+        let (_dir, mut p) = painter();
+        assert!(p.adopt_startup_size((30, 90)));
+        // Paints at the adopted size instead of exiting.
+        assert_eq!(p.tick(0, 100, (30, 90)).len(), 1);
+        // A later resize still ends the painter.
+        assert_eq!(p.tick(16, 100, (24, 80)), vec![Action::Exit]);
+    }
+
+    #[test]
+    fn a_startup_size_too_small_for_the_block_is_not_adopted() {
+        let (_dir, mut p) = painter();
+        assert!(!p.adopt_startup_size((1, 80)));
+        assert_eq!(p.tick(0, 100, (1, 80)), vec![Action::Exit]);
+    }
+
+    #[test]
     fn a_pinned_frame_only_addresses_the_block_rows() {
         let dir = tempfile::tempdir().unwrap();
         write_fixture(dir.path());
@@ -670,6 +774,7 @@ mod tests {
             geometry: Geometry::Pin { top: 3, height: 2 },
             rows: 24,
             cols: 80,
+            pixels: false,
             start_pgrp: 100,
             shell_pgrp: 0,
             loops: 0,

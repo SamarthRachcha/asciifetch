@@ -152,6 +152,7 @@ pub fn run(
         shell_pgrp: tty::parent_process_group().unwrap_or(0),
         loops: args.loops.unwrap_or(0),
         registry: &registry_path,
+        pixels: false,
     });
     let mut child = match spawn(&argv) {
         Ok(child) => child,
@@ -265,6 +266,7 @@ pub struct PainterArgs<'a> {
     pub shell_pgrp: i32,
     pub loops: u32,
     pub registry: &'a Path,
+    pub pixels: bool,
 }
 
 /// The exact argv the parent re-execs itself with.
@@ -287,6 +289,7 @@ pub fn painter_argv(args: PainterArgs<'_>) -> Vec<OsString> {
         OsString::from(args.shell_pgrp.to_string()),
         OsString::from(args.loops.to_string()),
         args.registry.as_os_str().to_owned(),
+        OsString::from(u8::from(args.pixels).to_string()),
     ]
 }
 
@@ -330,7 +333,7 @@ mod tests {
 
     #[test]
     fn the_argv_names_the_geometry_and_omits_nothing() {
-        fn text(geometry: painter::Geometry) -> Vec<String> {
+        fn text(geometry: painter::Geometry, pixels: bool) -> Vec<String> {
             painter_argv(PainterArgs {
                 geometry,
                 entry: Path::new("/e"),
@@ -342,17 +345,20 @@ mod tests {
                 shell_pgrp: 778,
                 loops: 0,
                 registry: Path::new("/r/x.json"),
+                pixels,
             })
             .iter()
             .map(|a| a.to_string_lossy().into_owned())
             .collect()
         }
-        let bottom = text(painter::Geometry::Bottom { strip: 12 });
+        let bottom = text(painter::Geometry::Bottom { strip: 12 }, false);
         assert_eq!(bottom[..3], ["__painter", "bottom", "/e"]);
         assert_eq!(bottom[5..8], ["12", "0", "24"]);
+        assert_eq!(bottom[13], "0");
 
-        let pin = text(painter::Geometry::Pin { top: 7, height: 12 });
+        let pin = text(painter::Geometry::Pin { top: 7, height: 12 }, true);
         assert_eq!(pin[1..3], ["pin", "/e"]);
+        assert_eq!(pin[13], "1");
         assert_eq!(pin[5..8], ["12", "7", "24"]);
     }
 

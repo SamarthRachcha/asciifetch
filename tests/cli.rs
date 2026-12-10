@@ -174,10 +174,13 @@ fn chafa_flags_conflict_as_documented() {
 }
 
 #[test]
-fn pixels_in_pinned_mode_is_a_usage_error() {
+fn pixels_in_strip_mode_is_a_usage_error() {
     // example.mp4 in the repo root is probeable, so this reaches the
     // post-probe mode check without needing a render.
-    let out = bin().args(["example.mp4", "--pixels"]).output().unwrap();
+    let out = bin()
+        .args(["example.mp4", "--pixels", "--strip"])
+        .output()
+        .unwrap();
     assert_eq!(out.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&out.stderr).contains("--pixels"));
 }

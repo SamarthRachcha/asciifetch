@@ -829,6 +829,30 @@ fn a_pixels_full_run_plays_and_restores() {
 }
 
 #[test]
+fn a_pixels_pin_runs_above_a_usable_prompt() {
+    let h = Harness::new();
+    let run = h.start_pin(&["--pixels"]);
+    assert!(
+        contains(&run.bytes, b"\x1b_Ga=T,f=100,i=1,p=1"),
+        "no kitty image in the pinned fetch:\n{}",
+        String::from_utf8_lossy(&run.bytes)
+    );
+    // The shell below the block must stay usable while the painter runs.
+    let (bytes, _status) = h.run_line("echo PIXELS-$((40+2))", Duration::from_millis(400));
+    assert!(
+        contains(&bytes, b"PIXELS-42"),
+        "prompt unusable while pinned:\n{}",
+        String::from_utf8_lossy(&bytes)
+    );
+    let stop = h.stop();
+    assert!(
+        contains(&stop, b"\x1b[r"),
+        "region not reset:\n{}",
+        String::from_utf8_lossy(&stop)
+    );
+}
+
+#[test]
 fn pixels_needs_no_chafa() {
     // Pixels frames are encoded in-process (PNG transmit); only the
     // symbol chafa paths require the binary. Run with a PATH that has

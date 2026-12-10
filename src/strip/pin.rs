@@ -149,22 +149,63 @@ pub fn run(
     // The cursor query reads the controlling terminal, not stdin, so a
     // `</dev/null` redirect still works.
     let Some(cursor) = crate::dsr::cursor_row() else {
-        return play_once(args, &prepared, &info);
+        return play_once(
+            args,
+            &prepared,
+            &info,
+            matches!(renderer, crate::render::Renderer::Pixels),
+        );
     };
 
-    let first = std::fs::read(frames::frame_path(&prepared.dir, 0))?;
-    let art = frames::split_lines(&String::from_utf8_lossy(&first));
-    let lines = compose_lines(&art, &info, art_width, cols, max_block);
-    let height = u16::try_from(lines.len()).unwrap_or(u16::MAX).max(1);
-    let layout = geometry::pin_layout(rows, cursor, height);
+    let layout = if matches!(renderer, crate::render::Renderer::Pixels) {
+        let blob = std::fs::read(frames::frame_path(&prepared.dir, 0))?;
+        let img_cols = u32::from(backend::kitty_cols(&blob).unwrap_or(art_width));
+        let img_rows = usize::from(backend::kitty_rows(&blob).unwrap_or(1));
+        let height = u16::try_from(
+            backend::pixels_block_height(&blob, &info, cols).min(usize::from(max_block)),
+        )
+        .unwrap_or(u16::MAX)
+        .max(1);
+        let layout = geometry::pin_layout(rows, cursor, height);
+        let beside = backend::beside_rows(&info, img_cols, u32::from(cols), layout.top);
+        let below: Vec<String> = if beside.is_none() {
+            info.iter()
+                .take(usize::from(height).saturating_sub(img_rows))
+                .cloned()
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let mut out = io::stdout().lock();
+        out.write_all(&escape::pin_preamble(layout.scroll))?;
+        out.write_all(&escape::pin_pixels_frame(
+            rows,
+            layout.top,
+            layout.height,
+            &blob,
+            beside.as_deref(),
+            &below,
+        ))?;
+        out.write_all(&escape::pin_finish(rows, layout.top, layout.height))?;
+        out.flush()?;
+        drop(out);
+        layout
+    } else {
+        let first = std::fs::read(frames::frame_path(&prepared.dir, 0))?;
+        let art = frames::split_lines(&String::from_utf8_lossy(&first));
+        let lines = compose_lines(&art, &info, art_width, cols, max_block);
+        let height = u16::try_from(lines.len()).unwrap_or(u16::MAX).max(1);
+        let layout = geometry::pin_layout(rows, cursor, height);
 
-    let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
-    let mut out = io::stdout().lock();
-    out.write_all(&escape::pin_preamble(layout.scroll))?;
-    out.write_all(&escape::pin_frame(rows, layout.top, layout.height, &refs))?;
-    out.write_all(&escape::pin_finish(rows, layout.top, layout.height))?;
-    out.flush()?;
-    drop(out);
+        let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
+        let mut out = io::stdout().lock();
+        out.write_all(&escape::pin_preamble(layout.scroll))?;
+        out.write_all(&escape::pin_frame(rows, layout.top, layout.height, &refs))?;
+        out.write_all(&escape::pin_finish(rows, layout.top, layout.height))?;
+        out.flush()?;
+        drop(out);
+        layout
+    };
 
     // Everything from here on must restore the margins if it fails, or the
     // shell would keep writing inside a block-shaped scroll region.
@@ -195,6 +236,7 @@ pub fn run(
         shell_pgrp: tty::parent_process_group().unwrap_or(0),
         loops: args.loops.unwrap_or(0),
         registry: &registry_path,
+        pixels: matches!(renderer, crate::render::Renderer::Pixels),
     });
     let mut child = match super::spawn(&argv) {
         Ok(child) => child,
@@ -238,14 +280,19 @@ pub fn run(
 }
 
 /// The old play-once path, reused when the terminal cannot report the cursor.
-fn play_once(args: &cli::Args, prepared: &frames::Prepared, info: &[String]) -> anyhow::Result<()> {
+fn play_once(
+    args: &cli::Args,
+    prepared: &frames::Prepared,
+    info: &[String],
+    pixels: bool,
+) -> anyhow::Result<()> {
     let run_opts = RunOpts {
         info_interval_ms: u64::from(args.info_interval_ms.max(1)),
         passthrough: args.fastfetch_passthrough(),
         no_fetch: args.no_fetch,
         no_key_exit: false,
         loops: 1,
-        pixels: false,
+        pixels,
     };
     let mut term = Terminal::enter()?;
     backend::play_inline(
