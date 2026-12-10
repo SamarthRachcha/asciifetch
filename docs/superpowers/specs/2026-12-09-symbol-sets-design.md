@@ -1,7 +1,7 @@
 # Symbol sets: kanji, emoji, custom ramps, and the optional chafa renderer
 
 Date: 2026-12-09
-Status: proposed
+Status: implemented
 
 ## Intent
 
