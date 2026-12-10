@@ -16,6 +16,7 @@ use anyhow::{Context, bail};
 
 use crate::ansi;
 use crate::backend::{self, RunOpts};
+use crate::chars::Ramp;
 use crate::cli;
 use crate::frames;
 use crate::probe::MediaInfo;
@@ -57,7 +58,12 @@ pub fn compose_lines(
 }
 
 /// Set up the pinned block, spawn the painter, and return control to the shell.
-pub fn run(args: &cli::Args, input: &Path, media: &MediaInfo) -> anyhow::Result<()> {
+pub fn run(
+    args: &cli::Args,
+    input: &Path,
+    media: &MediaInfo,
+    ramp: Option<&Ramp>,
+) -> anyhow::Result<()> {
     if !tty::is_tty(1) {
         bail!("pinned mode needs a terminal on stdout");
     }
@@ -121,7 +127,17 @@ pub fn run(args: &cli::Args, input: &Path, media: &MediaInfo) -> anyhow::Result<
     // it the art is fit to the usable block height even when `-W` fixes the
     // width, so it is never rendered only to be cropped.
     let cap = geometry::pin_cap(args.height, media.width, media.height, art_width, max_block);
-    let opts = frames::render_options(args, art_width, None, cap, fps);
+    let opts = frames::render_options(
+        args,
+        frames::RenderRequest {
+            media,
+            cols: art_width,
+            rows: None,
+            height_cap: cap,
+            fps,
+            ramp,
+        },
+    );
     let prepared = frames::prepare(input, media, &opts, args.no_cache, args.cache_max_size)?;
 
     // The cursor query reads the controlling terminal, not stdin, so a

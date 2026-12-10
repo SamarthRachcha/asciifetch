@@ -1,5 +1,3 @@
-#![allow(dead_code)] // TODO(Task 2): remove once the CLI resolves ramps.
-
 //! Symbol ramps for the art, plus named user ramps from the config file.
 
 use std::collections::BTreeMap;

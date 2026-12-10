@@ -57,7 +57,8 @@ asciifetch --stop
       --stop              stop the live painter (strip or pinned) and restore the screen
   -C, --color             truecolor output (the default)
   -g, --grayscale
-  -m, --map STR           custom character ramp
+  -m, --map STR           custom character ramp (any Unicode glyphs)
+      --chars SET         named glyph ramp: ascii, blocks, kana, kanji, emoji, or a config name
   -b, --braille           braille renderer
       --info-interval MS  system-info refresh period (default 1000)
       --fastfetch-args S  extra fastfetch arguments, appended last
@@ -89,6 +90,9 @@ asciifetch example.mp4 --strip --no-fetch  # live strip, art only (wider art)
 asciifetch example.mp4 --full --width 40   # blocking, fastfetch beside the art
 asciifetch loop.gif --full --fps 15 --loop 2
 asciifetch photo.png -b                # braille
+asciifetch clip.mp4 --chars kanji      # wide glyphs, same columns and aspect
+asciifetch photo.png --chars emoji     # still, emoji ramp
+asciifetch clip.mp4 -m " .:;+=xX$&"    # any literal Unicode ramp
 asciifetch --stop                      # stop the pinned fetch or strip on this terminal
 ```
 
@@ -148,6 +152,105 @@ the strip height while preserving the source aspect. The width is part of the
 cache key; resizing the terminal mid-playback ends the strip or pinned block (or
 is ignored until the next run).
 
+## Symbol ramps
+
+`--chars` selects a built-in ramp and `-m/--map` takes a literal one. Presets,
+darkest first:
+
+| Name | Ramp | Cells per glyph |
+|------|------|-----------------|
+| `ascii` | ` .:-=+*#%@` | 1 |
+| `blocks` | ` ░▒▓█` | 1 |
+| `kana` | ` ｦｱｲｳｴｵ` (halfwidth katakana) | 1 |
+| `kanji` | `　丶小木森` | 2 |
+| `emoji` | `🌑🌘🌗🌖🌕` | 2 |
+
+A ramp is 2–70 glyphs and may be narrow (one cell) or wide (two cells). Glyphs
+that are zero-width, wider than two cells, or control characters are rejected
+with exit 2; a mixed ramp is rejected unless its narrow glyphs are ASCII spaces,
+which become the ideographic space so the whole ramp is wide. Double-cell ramps
+are rendered at half the rune count, so the art keeps the requested column count
+and its aspect instead of doubling in width.
+
+`--chars` conflicts with `-m/--map` (use one), with `--braille`, and with
+`--symbols` (the optional chafa renderer, below). The legacy `-m` + `-b` pair is
+still accepted: braille wins, exactly as before.
+
+### Named ramps in the config file
+
+Save ramps you reuse (for example glyphs only your installed font has) in
+`$XDG_CONFIG_HOME/asciifetch/config.json`, else
+`~/.config/asciifetch/config.json`:
+
+```json
+{
+  "chars": {
+    "mykanji": "　丶小木森",
+    "dense":   " .:-=+*#%@"
+  }
+}
+```
+
+Then run `asciifetch clip.mp4 --chars mykanji`. Names are case-sensitive, may
+not shadow a built-in preset, and every ramp in the file is validated when the
+file is loaded — a typo is reported on the first run with the key and file path,
+even if you never select that ramp. A missing file is not an error; an
+unreadable or malformed one exits 2. Unknown top-level keys are ignored so the
+file can grow without breaking older builds.
+
+### Fonts
+
+`asciifetch` writes codepoints; the terminal's font stack draws them. It never
+selects, downloads, or bundles fonts. A ramp whose glyphs your font lacks shows
+tofu or blank cells — that is font coverage, not a renderer failure.
+
+| Preset | Font requirement |
+|--------|------------------|
+| `ascii`, `blocks` | any monospace font |
+| `kana` | a CJK font with halfwidth katakana forms |
+| `kanji` | a CJK font (`Noto Sans CJK`, `Source Han`, `IPAGothic`, …) |
+| `emoji` | an emoji font (`Noto Color Emoji`, `Adwaita`, `Twemoji`, …); colour depends on the font and terminal |
+
+Install a downloaded font for the current user and refresh the cache:
+
+```bash
+mkdir -p ~/.local/share/fonts
+cp YourFont.ttf ~/.local/share/fonts/
+fc-cache -f -v
+```
+
+Check coverage before choosing a ramp:
+
+```bash
+fc-match 'Noto Sans CJK JP'   # the file fontconfig would pick
+fc-match -s monospace | head  # the fallback chain for a generic family
+fc-list :lang=ja family | head
+```
+
+Put the CJK/emoji font in your terminal's stack. Key names vary by version:
+
+```ini
+# kitty (~/.config/kitty/kitty.conf)
+font_family      JetBrains Mono
+symbol_map       U+3000-U+9FFF Noto Sans CJK JP
+
+# wezterm (~/.config/wezterm/wezterm.lua)
+font = wezterm.font_with_fallback({ "JetBrains Mono", "Noto Sans CJK JP" })
+
+# alacritty (~/.config/alacritty/alacritty.toml); fallback comes from fontconfig
+[font.normal]
+family = "JetBrains Mono"
+
+# foot (~/.config/foot/foot.ini)
+font=JetBrains Mono:size=12,Noto Sans CJK JP:size=12
+```
+
+GNOME Terminal has one profile font and relies on fontconfig fallback; ensure a
+CJK/emoji font is installed and visible to fontconfig. Terminals differ in
+emoji rendering: some draw them monochrome, some colour, and some make them
+three cells wide and wrap. If a terminal wraps the `emoji` preset, use `kanji`
+or `blocks` there.
+
 ## Backends
 
 `asciifetch` can play frames two ways:
@@ -192,7 +295,7 @@ deleted out from under a running strip (on this terminal or another).
 |------|---------|
 | 0    | finished, the play ended, the strip or pinned fetch started, or the user pressed a key / Ctrl-C |
 | 1    | error (missing input, probe/render failure, fastfetch failure) |
-| 2    | usage error (currently `--no-cache` without `--full`) |
+| 2    | usage error (bad flags, unknown ramp name, invalid ramp or config, `--no-cache` without `--full`) |
 | 130  | terminated by a real `SIGINT` or `SIGTERM` |
 
 A terminal `Ctrl-C` is a normal keypress in raw mode and exits 0; a signal sent
@@ -216,6 +319,9 @@ The playback modes are specified and planned in the repository:
   bottom strip, scroll region, painter/registry, and accepted limitations.
 - [Info beside the art](docs/superpowers/specs/2026-12-07-strip-info-design.md)
   — the launch-time info snapshot, width budget, and composed paint.
+- [Symbol sets](docs/superpowers/specs/2026-12-09-symbol-sets-design.md) — the
+  preset table, Unicode proxy/substitution, wide-glyph geometry, config ramps,
+  and the optional chafa renderer.
 - [Plan](docs/superpowers/plans/2026-12-08-pinned-fetch.md) — the pinned
   implementation steps and the tests that pin them.
 

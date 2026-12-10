@@ -59,8 +59,10 @@ impl Harness {
         let root = tempfile::tempdir().expect("temp dir");
         let cache = root.path().join("cache");
         let runtime = root.path().join("runtime");
+        let config = root.path().join("config");
         std::fs::create_dir_all(&cache).unwrap();
         std::fs::create_dir_all(&runtime).unwrap();
+        std::fs::create_dir_all(&config).unwrap();
 
         let fixture = root.path().join("testsrc.gif");
         let status = Command::new("ffmpeg")
@@ -129,6 +131,7 @@ impl Harness {
             .stderr(Stdio::from(slave.try_clone().unwrap()))
             .env("XDG_CACHE_HOME", &cache)
             .env("XDG_RUNTIME_DIR", &runtime)
+            .env("XDG_CONFIG_HOME", &config)
             .env("ASCIIFETCH_FASTFETCH", &fake_fastfetch)
             .env("TERM", "xterm-256color");
         // SAFETY: `setsid`, `open`, `ioctl`, and `close` are async-signal-safe
@@ -478,6 +481,12 @@ fn contains(haystack: &[u8], needle: &[u8]) -> bool {
         .any(|window| window == needle)
 }
 
+/// Whether any character of `glyphs` appears in the captured bytes.
+fn contains_any(bytes: &[u8], glyphs: &str) -> bool {
+    let text = String::from_utf8_lossy(bytes);
+    glyphs.chars().any(|glyph| text.contains(glyph))
+}
+
 /// Every row number in an `ESC[row;colH` sequence that sits between a cursor
 /// save (`ESC7`) and restore (`ESC8`) — i.e. rows the painter addressed.
 fn rows_inside_cursor_saves(bytes: &[u8]) -> Vec<u16> {
@@ -644,6 +653,35 @@ fn the_default_keeps_its_painter_alive() {
         "the pinned painter stopped:\n{}",
         String::from_utf8_lossy(&more)
     );
+}
+
+#[test]
+fn a_wide_ramp_starts_a_live_strip() {
+    let h = Harness::new();
+    let run = h.start(&["--fps", "2", "--chars", "kanji"]);
+    assert!(
+        contains_any(&run.bytes, "　丶小木森"),
+        "no kanji in the strip:\n{}",
+        String::from_utf8_lossy(&run.bytes)
+    );
+}
+
+#[test]
+fn a_wide_ramp_pins_and_stop_releases_it() {
+    let h = Harness::new();
+    let run = h.start_pin(&["--fps", "2", "--chars", "kanji"]);
+    assert!(
+        contains_any(&run.bytes, "　丶小木森"),
+        "no kanji in the pinned fetch:\n{}",
+        String::from_utf8_lossy(&run.bytes)
+    );
+    let stop = h.stop();
+    assert!(
+        contains(&stop, b"\x1b[r"),
+        "region not reset:\n{}",
+        String::from_utf8_lossy(&stop)
+    );
+    assert!(!h.registry().exists());
 }
 
 #[test]

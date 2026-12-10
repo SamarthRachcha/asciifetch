@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use anyhow::Context;
 
 use crate::cache;
+use crate::chars::Ramp;
 use crate::cli;
 use crate::manifest::Manifest;
 use crate::probe::MediaInfo;
@@ -20,24 +21,30 @@ pub struct Prepared {
     _staging: Option<tempfile::TempDir>,
 }
 
+/// Everything one render call needs besides the CLI arguments.
+pub struct RenderRequest<'a> {
+    pub media: &'a MediaInfo,
+    pub cols: u16,
+    pub rows: Option<u16>,
+    pub height_cap: Option<u16>,
+    pub fps: f32,
+    pub ramp: Option<&'a Ramp>,
+}
+
 /// The single place the art-mode precedence lives: colour only applies when no
-/// other mode is set, and the custom map is cloned, not moved.
-pub fn render_options(
-    args: &cli::Args,
-    cols: u16,
-    rows: Option<u16>,
-    height_cap: Option<u16>,
-    fps: f32,
-) -> RenderOptions {
+/// other mode is set, and the resolved ramp is cloned, not moved.
+pub fn render_options(args: &cli::Args, req: RenderRequest<'_>) -> RenderOptions {
     RenderOptions {
-        cols,
-        rows,
-        height_cap,
-        fps,
-        color: args.color || (args.map.is_none() && !args.grayscale && !args.braille),
+        cols: req.cols,
+        rows: req.rows,
+        height_cap: req.height_cap,
+        fps: req.fps,
+        color: args.color || (req.ramp.is_none() && !args.grayscale && !args.braille),
         grayscale: args.grayscale,
         braille: args.braille,
-        map: args.map.clone(),
+        map: req.ramp.cloned(),
+        src_w: req.media.width,
+        src_h: req.media.height,
     }
 }
 
@@ -114,12 +121,35 @@ pub fn frame_path(dir: &Path, index: u32) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::chars::Ramp;
+    use crate::probe::{MediaInfo, MediaKind};
     use clap::Parser;
 
     fn args_with(extra: &[&str]) -> crate::cli::Args {
         let mut argv = vec!["asciifetch", "x"];
         argv.extend(extra);
         crate::cli::Args::parse_from(argv)
+    }
+
+    fn media() -> MediaInfo {
+        MediaInfo {
+            kind: MediaKind::Animated,
+            width: 64,
+            height: 48,
+            fps: 30.0,
+            duration_ms: 300,
+        }
+    }
+
+    fn request<'a>(media: &'a MediaInfo, ramp: Option<&'a Ramp>) -> RenderRequest<'a> {
+        RenderRequest {
+            media,
+            cols: 40,
+            rows: None,
+            height_cap: None,
+            fps: 30.0,
+            ramp,
+        }
     }
 
     #[test]
@@ -142,17 +172,43 @@ mod tests {
     }
 
     #[test]
+    fn render_options_carries_the_resolved_ramp_and_source_dims() {
+        let media = media();
+        let kanji = Ramp::parse("　丶小木森").unwrap();
+        let opts = render_options(
+            &args_with(&["--chars", "kanji"]),
+            request(&media, Some(&kanji)),
+        );
+        assert_eq!(opts.map.as_ref(), Some(&kanji));
+        assert_eq!(opts.src_w, 64);
+        assert_eq!(opts.src_h, 48);
+        assert!(!opts.color);
+    }
+
+    #[test]
     fn render_options_is_the_single_place_for_mode_precedence() {
-        let plain = render_options(&args_with(&[]), 40, None, None, 30.0);
+        let media = media();
+        let plain = render_options(&args_with(&[]), request(&media, None));
         assert!(plain.color && !plain.grayscale && !plain.braille && plain.map.is_none());
 
-        let gray = render_options(&args_with(&["-g"]), 40, None, None, 30.0);
+        let gray = render_options(&args_with(&["-g"]), request(&media, None));
         assert!(!gray.color && gray.grayscale);
 
-        let mapped = render_options(&args_with(&["-m", " .#"]), 40, None, None, 30.0);
-        assert!(!mapped.color && mapped.map.as_deref() == Some(" .#"));
+        let ramp = Ramp::parse(" .#").unwrap();
+        let mapped = render_options(&args_with(&[]), request(&media, Some(&ramp)));
+        assert!(!mapped.color && mapped.map.as_ref().map(|r| r.glyphs.as_str()) == Some(" .#"));
 
-        let sized = render_options(&args_with(&[]), 40, Some(10), Some(8), 12.0);
+        let sized = render_options(
+            &args_with(&[]),
+            RenderRequest {
+                media: &media,
+                cols: 40,
+                rows: Some(10),
+                height_cap: Some(8),
+                fps: 12.0,
+                ramp: None,
+            },
+        );
         assert_eq!(sized.rows, Some(10));
         assert_eq!(sized.height_cap, Some(8));
         assert_eq!(sized.fps, 12.0);

@@ -6,6 +6,7 @@
 //! `frames/%06d.ansi`; the intermediates never survive a successful render.
 
 use crate::cache;
+use crate::chars::Ramp;
 use crate::manifest::Manifest;
 use crate::probe::{MediaInfo, MediaKind};
 use anyhow::{Context, Result, bail};
@@ -35,7 +36,9 @@ pub struct RenderOptions {
     pub color: bool,
     pub grayscale: bool,
     pub braille: bool,
-    pub map: Option<String>,
+    pub map: Option<Ramp>,
+    pub src_w: u32,
+    pub src_h: u32,
 }
 
 impl RenderOptions {
@@ -54,14 +57,14 @@ impl RenderOptions {
             .map(|c| c.to_string())
             .unwrap_or_else(|| "-".into());
         let map = match &self.map {
-            Some(map) => format!("{}:{map}", map.len()),
+            Some(map) => format!("{}:{}:{}", map.glyphs.len(), map.cells, map.glyphs),
             None => "-".to_string(),
         };
         // Precedence means `color` only changes the bytes when no other art
         // mode is set, so `-C -g` and `-g` must share a cache entry.
         let color = self.color && !self.grayscale && !self.braille && self.map.is_none();
         format!(
-            "asciifetch-render-v1;cols={};rows={};cap={};fps={};color={};grayscale={};braille={};map={}",
+            "asciifetch-render-v2;cols={};rows={};cap={};fps={};color={};grayscale={};braille={};map={}",
             self.cols,
             rows,
             cap,
@@ -72,6 +75,11 @@ impl RenderOptions {
             map,
         )
     }
+}
+
+/// The ramp that actually shapes the art: braille wins over a legacy `-m`.
+fn active_ramp(opts: &RenderOptions) -> Option<&Ramp> {
+    opts.map.as_ref().filter(|_| !opts.braille)
 }
 
 /// Render an fps for ffmpeg and fingerprints: an integer when whole, otherwise
@@ -127,10 +135,16 @@ pub fn ffmpeg_args(
 /// `ascii-image-converter` argv for one PNG frame.
 ///
 /// Art-mode precedence is braille > custom map > grayscale > colour; at most one
-/// mode flag is ever emitted. The frame path is always the final argument.
+/// mode flag is ever emitted. A two-cell ramp asks for half the runes so the
+/// art keeps the requested column count and aspect. The frame path is always
+/// the final argument.
 pub fn converter_args(frame: &Path, opts: &RenderOptions) -> Vec<String> {
     let mut args: Vec<String> = Vec::new();
-    if let Some(cap) = opts.height_cap {
+    let ramp = active_ramp(opts);
+    if ramp.is_some_and(|ramp| ramp.cells == 2) {
+        let (width, height) = wide_size(opts);
+        args.extend(["-d".into(), format!("{width},{height}")]);
+    } else if let Some(cap) = opts.height_cap {
         // Aspect-preserving height cap: never stretches to exact cells.
         args.extend(["-H".into(), cap.to_string()]);
     } else {
@@ -141,8 +155,12 @@ pub fn converter_args(frame: &Path, opts: &RenderOptions) -> Vec<String> {
     }
     if opts.braille {
         args.push("-b".into());
-    } else if let Some(map) = &opts.map {
-        args.extend(["-m".into(), map.clone()]);
+    } else if let Some(ramp) = ramp {
+        if ramp.is_ascii() {
+            args.extend(["-m".into(), ramp.glyphs.clone()]);
+        } else {
+            args.extend(["-m".into(), ramp.proxy()]);
+        }
     } else if opts.grayscale {
         args.push("-g".into());
     } else if opts.color {
@@ -150,6 +168,27 @@ pub fn converter_args(frame: &Path, opts: &RenderOptions) -> Vec<String> {
     }
     args.push(frame.to_string_lossy().into_owned());
     args
+}
+
+/// Rune width and row count for a two-cell ramp.
+///
+/// Each rune occupies two terminal cells, so the converter is asked for half
+/// the columns and the row count that preserves the source aspect.
+fn wide_size(opts: &RenderOptions) -> (u16, u16) {
+    let cols = u64::from(opts.cols.max(1));
+    let src_w = u64::from(opts.src_w.max(1));
+    let src_h = u64::from(opts.src_h.max(1));
+    let width = cols / 2;
+    let (width, height) = if let Some(cap) = opts.height_cap {
+        let cap = u64::from(cap);
+        (cap.saturating_mul(src_w) / src_h, cap)
+    } else if let Some(rows) = opts.rows {
+        (width, u64::from(rows))
+    } else {
+        (width, cols.saturating_mul(src_h) / (2 * src_w))
+    };
+    let clamp = |value: u64| u16::try_from(value.max(1)).unwrap_or(u16::MAX);
+    (clamp(width), clamp(height))
 }
 
 /// Render `input` into `staging` and describe the result.
@@ -227,8 +266,11 @@ pub fn render_into(
                     String::from_utf8_lossy(&output.stderr).trim()
                 );
             }
-            fs::write(&out, &output.stdout)
-                .with_context(|| format!("failed to write {}", out.display()))?;
+            let written = match active_ramp(opts) {
+                Some(ramp) if !ramp.is_ascii() => fs::write(&out, ramp.substitute(&output.stdout)),
+                _ => fs::write(&out, &output.stdout),
+            };
+            written.with_context(|| format!("failed to write {}", out.display()))?;
             Ok(out)
         })
         .collect();
@@ -330,6 +372,7 @@ fn tool_version(tool: &str, args: &[&str]) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::chars::Ramp;
     use crate::probe::{MediaInfo, MediaKind};
     use std::path::Path;
 
@@ -343,6 +386,8 @@ mod tests {
             grayscale: false,
             braille: false,
             map: None,
+            src_w: 2560,
+            src_h: 1080,
         }
     }
 
@@ -394,7 +439,7 @@ mod tests {
         assert!(a.contains(&"-g".to_string()));
 
         o.grayscale = false;
-        o.map = Some(" .:-=#@".into());
+        o.map = Some(Ramp::parse(" .:-=#@").unwrap());
         let a = converter_args(Path::new("/f.png"), &o);
         assert_eq!(a.iter().filter(|x| *x == " .:-=#@").count(), 1);
         assert!(
@@ -485,7 +530,7 @@ mod tests {
         o.rows = Some(20);
         assert_ne!(base, o.fingerprint());
         let mut o = opts(40);
-        o.map = Some(" .#@".into());
+        o.map = Some(Ramp::parse(" .#@").unwrap());
         assert_ne!(base, o.fingerprint());
     }
 
@@ -517,6 +562,165 @@ mod tests {
         let mut dimensioned = opts(40);
         dimensioned.rows = Some(12);
         assert_ne!(capped.fingerprint(), dimensioned.fingerprint());
+    }
+
+    #[test]
+    fn a_narrow_multibyte_ramp_uses_the_proxy_and_keeps_geometry() {
+        let ramp = Ramp::parse(" ░▒▓█").unwrap();
+        let mut o = opts(40);
+        o.map = Some(ramp.clone());
+        let a = converter_args(Path::new("/f.png"), &o);
+        assert!(a.windows(2).any(|w| w[0] == "-W" && w[1] == "40"));
+        assert!(a.windows(2).any(|w| w[0] == "-m" && w[1] == ramp.proxy()));
+        assert!(!a.iter().any(|x| ["-C", "-g", "-b"].contains(&x.as_str())));
+    }
+
+    #[test]
+    fn a_wide_ramp_halves_the_runes_and_preserves_aspect() {
+        let ramp = Ramp::parse("　丶小木森").unwrap();
+        let mut o = opts(40);
+        o.map = Some(ramp);
+        let a = converter_args(Path::new("/f.png"), &o);
+        assert!(a.windows(2).any(|w| w[0] == "-d" && w[1] == "20,8"));
+        assert!(!a.iter().any(|x| x == "-W" || x == "-H"));
+
+        o.cols = 41;
+        let a = converter_args(Path::new("/f.png"), &o);
+        assert!(a.windows(2).any(|w| w[0] == "-d" && w[1] == "20,8"));
+
+        o.cols = 40;
+        o.height_cap = Some(6);
+        let a = converter_args(Path::new("/f.png"), &o);
+        assert!(a.windows(2).any(|w| w[0] == "-d" && w[1] == "14,6"));
+        assert!(!a.iter().any(|x| x == "-W" || x == "-H"));
+
+        o.height_cap = None;
+        o.rows = Some(10);
+        let a = converter_args(Path::new("/f.png"), &o);
+        assert!(a.windows(2).any(|w| w[0] == "-d" && w[1] == "20,10"));
+    }
+
+    #[test]
+    fn a_pure_ascii_ramp_is_byte_identical_to_today() {
+        let mut o = opts(40);
+        o.map = Some(Ramp::parse(" .#@").unwrap());
+        let a = converter_args(Path::new("/f.png"), &o);
+        assert!(a.windows(2).any(|w| w[0] == "-W" && w[1] == "40"));
+        assert!(a.windows(2).any(|w| w[0] == "-m" && w[1] == " .#@"));
+        assert!(!a.iter().any(|x| x == "-d"));
+    }
+
+    #[test]
+    fn braille_still_wins_over_a_map() {
+        let mut o = opts(40);
+        o.braille = true;
+        o.map = Some(Ramp::parse("　丶小木森").unwrap());
+        let a = converter_args(Path::new("/f.png"), &o);
+        assert!(a.contains(&"-b".to_string()));
+        assert!(!a.iter().any(|x| x == "-m" || x == "-d"));
+    }
+
+    #[test]
+    fn kanji_frames_fit_the_requested_width_and_contain_no_proxy() {
+        let dir = tempfile::tempdir().unwrap();
+        let png = dir.path().join("k.png");
+        let status = Command::new("ffmpeg")
+            .args([
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc=size=64x48",
+                "-vframes",
+                "1",
+                "-y",
+            ])
+            .arg(&png)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let staging = dir.path().join("out");
+        std::fs::create_dir_all(&staging).unwrap();
+
+        let ramp = Ramp::parse("　丶小木森").unwrap();
+        let mut options = opts(20);
+        options.src_w = 64;
+        options.src_h = 48;
+        options.map = Some(ramp.clone());
+        options.color = false;
+        render_into(&png, &still_info(), &options, &staging).unwrap();
+
+        let text = fs::read_to_string(staging.join("frames/000001.ansi")).unwrap();
+        let lines = crate::frames::split_lines(&text);
+        assert!(!lines.is_empty());
+        let proxy = ramp.proxy();
+        for line in &lines {
+            assert_eq!(crate::ansi::visible_width(line), 20, "line {line:?}");
+            for ch in line.chars() {
+                if ch != ' ' {
+                    assert!(ramp.glyphs.contains(ch), "unexpected {ch:?} in {line:?}");
+                }
+                assert!(!proxy.contains(ch), "proxy {ch:?} left in {line:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn blocks_frames_keep_one_cell_per_glyph() {
+        let dir = tempfile::tempdir().unwrap();
+        let png = dir.path().join("b.png");
+        let status = Command::new("ffmpeg")
+            .args([
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc=size=64x48",
+                "-vframes",
+                "1",
+                "-y",
+            ])
+            .arg(&png)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let staging = dir.path().join("out");
+        std::fs::create_dir_all(&staging).unwrap();
+
+        let ramp = Ramp::parse(" ░▒▓█").unwrap();
+        let mut options = opts(20);
+        options.src_w = 64;
+        options.src_h = 48;
+        options.map = Some(ramp.clone());
+        options.color = false;
+        render_into(&png, &still_info(), &options, &staging).unwrap();
+
+        let text = fs::read_to_string(staging.join("frames/000001.ansi")).unwrap();
+        let lines = crate::frames::split_lines(&text);
+        assert!(!lines.is_empty());
+        let proxy = ramp.proxy();
+        for line in &lines {
+            assert_eq!(line.chars().count(), 20, "line {line:?}");
+            assert_eq!(crate::ansi::visible_width(line), 20, "line {line:?}");
+            for ch in line.chars() {
+                assert!(ramp.glyphs.contains(ch), "unexpected {ch:?} in {line:?}");
+                assert!(!proxy.contains(ch), "proxy {ch:?} left in {line:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_fingerprint_is_v2_and_distinguishes_ramp_width_class() {
+        let base = opts(40).fingerprint();
+        assert!(base.starts_with("asciifetch-render-v2;"), "{base}");
+        let mut narrow = opts(40);
+        narrow.map = Some(Ramp::parse(" .#@").unwrap());
+        let mut wide = opts(40);
+        wide.map = Some(Ramp::parse("　丶小木森").unwrap());
+        assert_ne!(narrow.fingerprint(), wide.fingerprint());
+        assert_ne!(narrow.fingerprint(), opts(40).fingerprint());
     }
 
     #[test]
@@ -554,6 +758,8 @@ mod tests {
             grayscale: true,
             braille: false,
             map: None,
+            src_w: 2560,
+            src_h: 1080,
         };
         let staging = tempfile::tempdir().unwrap();
         render_into(&input, &media, &options, staging.path()).unwrap();

@@ -63,6 +63,10 @@ pub struct Args {
     #[arg(short = 'm', long, value_name = "STR")]
     pub map: Option<String>,
 
+    /// Named glyph ramp: ascii, blocks, kana, kanji, emoji, or a config name
+    #[arg(long, value_name = "SET", conflicts_with_all = ["map", "braille"])]
+    pub chars: Option<String>,
+
     /// Use the braille renderer
     #[arg(short = 'b', long)]
     pub braille: bool,
@@ -292,6 +296,21 @@ mod tests {
                 .strip_rows,
             Some(10)
         );
+    }
+
+    #[test]
+    fn chars_conflicts_with_map_and_braille() {
+        assert!(
+            Args::try_parse_from(["asciifetch", "in.mp4", "--chars", "kanji", "-m", "x"]).is_err()
+        );
+        assert!(Args::try_parse_from(["asciifetch", "in.mp4", "--chars", "kanji", "-b"]).is_err());
+    }
+
+    #[test]
+    fn the_legacy_map_flag_still_parses_with_braille() {
+        let args = Args::try_parse_from(["asciifetch", "in.mp4", "-m", " .#", "-b"]).unwrap();
+        assert!(args.braille);
+        assert_eq!(args.map.as_deref(), Some(" .#"));
     }
 
     #[test]

@@ -67,6 +67,22 @@ fn run(mut args: cli::Args) -> anyhow::Result<i32> {
     let input = std::path::absolute(requested)
         .with_context(|| format!("failed to resolve {}", requested.display()))?;
     args.input = Some(input.clone());
+    // Validate the symbol ramp and config before probing or entering the
+    // terminal, so a typo never paints half a screen.
+    let config = match chars::Config::load() {
+        Ok(config) => config,
+        Err(message) => {
+            eprintln!("asciifetch: {message}");
+            return Ok(2);
+        }
+    };
+    let ramp = match chars::resolve(args.map.as_deref(), args.chars.as_deref(), &config) {
+        Ok(ramp) => ramp,
+        Err(message) => {
+            eprintln!("asciifetch: {message}");
+            return Ok(2);
+        }
+    };
     // Probe before touching the terminal so a corrupt input fails cleanly and
     // does not depend on stdout being a tty.
     let media = probe::probe(&input)?;
@@ -88,17 +104,17 @@ fn run(mut args: cli::Args) -> anyhow::Result<i32> {
         cache::clear()?;
     }
     if pinned {
-        strip::pin::run(&args, &input, &media)?;
+        strip::pin::run(&args, &input, &media, ramp.as_ref())?;
         return Ok(0);
     }
     if strip_mode {
-        strip::run(&args, &input, &media)?;
+        strip::run(&args, &input, &media, ramp.as_ref())?;
         return Ok(0);
     }
 
     let mut term = Terminal::enter()?;
     // Stills and `--full` keep the existing full-screen compositor.
-    let code = run_playback(&args, &media, &mut term)?;
+    let code = run_playback(&args, &media, &mut term, ramp.as_ref())?;
     // Restore cursor/mode before the process exits (never exit while alive).
     drop(term);
     Ok(code)
@@ -108,6 +124,7 @@ fn run_playback(
     args: &cli::Args,
     media: &probe::MediaInfo,
     term: &mut Terminal,
+    ramp: Option<&chars::Ramp>,
 ) -> anyhow::Result<i32> {
     // Stills render a single frame and print it once; `--loop` only applies to
     // animated inputs, which stay infinite (0) unless told otherwise.
@@ -141,7 +158,17 @@ fn run_playback(
         .width
         .unwrap_or_else(|| term::auto_width(term.size().0));
 
-    let render_opts = frames::render_options(args, cols, args.height, None, fps);
+    let render_opts = frames::render_options(
+        args,
+        frames::RenderRequest {
+            media,
+            cols,
+            rows: args.height,
+            height_cap: None,
+            fps,
+            ramp,
+        },
+    );
 
     let input = args.input.as_deref().context("missing INPUT")?;
     let prepared = frames::prepare(

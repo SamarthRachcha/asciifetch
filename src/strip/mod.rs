@@ -24,13 +24,19 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use anyhow::{Context, bail};
 
 use crate::ansi;
+use crate::chars::Ramp;
 use crate::cli;
 use crate::frames;
 use crate::probe::MediaInfo;
 use crate::tty;
 
 /// Set up the strip, spawn the painter, and return control to the shell.
-pub fn run(args: &cli::Args, input: &Path, media: &MediaInfo) -> anyhow::Result<()> {
+pub fn run(
+    args: &cli::Args,
+    input: &Path,
+    media: &MediaInfo,
+    ramp: Option<&Ramp>,
+) -> anyhow::Result<()> {
     if !tty::is_tty(1) {
         bail!("strip mode needs a terminal on stdout");
     }
@@ -99,7 +105,17 @@ pub fn run(args: &cli::Args, input: &Path, media: &MediaInfo) -> anyhow::Result<
     };
 
     let fps = args.fps.unwrap_or(media.fps.min(30.0)).max(0.001);
-    let opts = frames::render_options(args, width, None, cap, fps);
+    let opts = frames::render_options(
+        args,
+        frames::RenderRequest {
+            media,
+            cols: width,
+            rows: None,
+            height_cap: cap,
+            fps,
+            ramp,
+        },
+    );
     let prepared = frames::prepare(input, media, &opts, args.no_cache, args.cache_max_size)?;
 
     // A previous strip on this tty must be gone before the new region is set.

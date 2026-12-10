@@ -1,7 +1,19 @@
 use std::process::Command;
 
 fn bin() -> Command {
-    Command::new(env!("CARGO_BIN_EXE_asciifetch"))
+    let mut command = Command::new(env!("CARGO_BIN_EXE_asciifetch"));
+    // A path that does not exist, so a developer's real config never changes
+    // these results. Config tests override this with their own tempdir.
+    command.env(
+        "XDG_CONFIG_HOME",
+        std::env::temp_dir().join("asciifetch-cli-tests-no-config"),
+    );
+    command
+}
+
+fn config_dir(dir: &std::path::Path) {
+    let asciifetch = dir.join("asciifetch");
+    std::fs::create_dir_all(&asciifetch).unwrap();
 }
 
 #[test]
@@ -32,6 +44,7 @@ fn help_lists_every_documented_flag() {
         "--strip",
         "--stop",
         "--strip-rows",
+        "--chars <",
     ] {
         assert!(s.contains(flag), "help did not mention `{flag}`:\n{s}");
     }
@@ -43,7 +56,7 @@ fn help_lists_every_documented_flag() {
 
 #[test]
 fn no_cache_in_strip_mode_is_a_usage_error_for_animations() {
-    let output = std::process::Command::new(env!("CARGO_BIN_EXE_asciifetch"))
+    let output = bin()
         .args(["example.mp4", "--strip", "--no-cache"])
         .output()
         .unwrap();
@@ -52,10 +65,7 @@ fn no_cache_in_strip_mode_is_a_usage_error_for_animations() {
 
 #[test]
 fn no_cache_with_the_default_is_a_usage_error_for_animations() {
-    let output = std::process::Command::new(env!("CARGO_BIN_EXE_asciifetch"))
-        .args(["example.mp4", "--no-cache"])
-        .output()
-        .unwrap();
+    let output = bin().args(["example.mp4", "--no-cache"]).output().unwrap();
     assert_eq!(output.status.code(), Some(2));
 }
 
@@ -133,4 +143,57 @@ fn info_interval_is_the_documented_name() {
         .output()
         .unwrap();
     assert_eq!(out.status.code(), Some(2));
+}
+
+#[test]
+fn an_unknown_chars_name_is_a_usage_error() {
+    let out = bin()
+        .args(["example.mp4", "--chars", "nope"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    let err = String::from_utf8_lossy(&out.stderr);
+    for name in ["ascii", "blocks", "kana", "kanji", "emoji"] {
+        assert!(err.contains(name), "missing built-in `{name}`: {err}");
+    }
+}
+
+#[test]
+fn config_defined_ramps_are_listed_in_the_unknown_name_error() {
+    let dir = tempfile::tempdir().unwrap();
+    config_dir(dir.path());
+    std::fs::write(
+        dir.path().join("asciifetch/config.json"),
+        r#"{"chars":{"mykanji":"　丶小木森"}}"#,
+    )
+    .unwrap();
+
+    let out = bin()
+        .env("XDG_CONFIG_HOME", dir.path())
+        .args(["example.mp4", "--chars", "nope"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("mykanji"), "config name missing: {err}");
+}
+
+#[test]
+fn an_invalid_config_is_a_usage_error() {
+    let dir = tempfile::tempdir().unwrap();
+    config_dir(dir.path());
+    let path = dir.path().join("asciifetch/config.json");
+    std::fs::write(&path, b"{ nope").unwrap();
+
+    let out = bin()
+        .env("XDG_CONFIG_HOME", dir.path())
+        .args(["example.mp4", "--chars", "kanji"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.contains(&path.display().to_string()),
+        "config path missing: {err}"
+    );
 }
