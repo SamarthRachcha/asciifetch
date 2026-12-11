@@ -65,6 +65,7 @@ asciifetch --stop
       --renderer <auto|converter|chafa>  frame renderer (default: auto)
       --symbols EXPR      chafa symbol expression; implies chafa (e.g. block, braille, wide, ascii)
       --pixels            show the media itself as real pixels (kitty graphics; stills, pinned, and --full)
+      --mosaic <LEVEL>    chunky half-block mosaic: 8, 16, 32, or 64
       --info-interval MS  system-info refresh period (default 1000)
       --fastfetch-args S  extra fastfetch arguments, appended last
       --backend <auto|native|compat>
@@ -319,6 +320,38 @@ Scope notes:
   noticeably larger than text frames, but far smaller than raw RGBA.
 - Inside tmux, graphics may need passthrough enabled
   (`tmux set -g allow-passthrough on`); direct Ghostty works without it.
+
+## Mosaic mode (optional)
+
+`--mosaic 8|16|32|64` redraws the media as chunky half-block tiles — one
+cell per block column, two colour samples per cell (the upper half is the
+cell's foreground, the lower half its background). Unlike `--pixels`,
+frames are ordinary text, so it works in every mode: stills, pinned,
+`--strip`, and `--full`.
+
+```bash
+asciifetch photo.png --mosaic 8       # coarse tiles, 256 colours
+asciifetch clip.mp4 --mosaic 16       # pinned, 65k colours
+asciifetch clip.mp4 --mosaic 64 --full
+```
+
+The level sets both density and colour budget:
+
+| level | width             | colours |
+|-------|-------------------|---------|
+| 8     | ¼ of the terminal | 256, palette sampled from the frame |
+| 16    | ½                 | 65,536 (RGB565) |
+| 32    | ¾                 | true colour |
+| 64    | full              | true colour |
+
+`-W/--width` and `-H/--height` still bound the tile grid, and the rows
+follow the source aspect at a 2:1 cell aspect. Going from 32 to 64 changes
+the grid density only — both are true colour, and the difference in the
+colour budget is not perceptible.
+
+Needs chafa (the same optional dependency as `--symbols`). Conflicts with
+`--pixels`, `--symbols`, `--chars`, `-m/--map`, `-b/--braille`, `-g`, and
+`--renderer converter`.
 
 ## Backends
 
