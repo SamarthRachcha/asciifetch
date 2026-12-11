@@ -367,31 +367,30 @@ impl Painter {
     fn frame_bytes(&self, index: u64) -> anyhow::Result<Vec<u8>> {
         let frame = (index % u64::from(self.frame_count)) as u32;
         let bytes = std::fs::read(frames::frame_path(&self.entry, frame))?;
-        if self.pixels {
-            if let Geometry::Pin { top, height } = self.geometry {
-                let img_cols =
-                    u32::from(crate::backend::kitty_cols(&bytes).unwrap_or(self.art_width));
-                let beside =
-                    crate::backend::beside_rows(&self.info, img_cols, u32::from(self.cols), top);
-                let img_rows = usize::from(crate::backend::kitty_rows(&bytes).unwrap_or(1));
-                let below: Vec<String> = if beside.is_none() {
-                    self.info
-                        .iter()
-                        .take(usize::from(height).saturating_sub(img_rows))
-                        .cloned()
-                        .collect()
-                } else {
-                    Vec::new()
-                };
-                return Ok(escape::pin_pixels_frame(
-                    self.rows,
-                    top,
-                    height,
-                    &bytes,
-                    beside.as_deref(),
-                    &below,
-                ));
-            }
+        if self.pixels
+            && let Geometry::Pin { top, height } = self.geometry
+        {
+            let img_cols = u32::from(crate::backend::kitty_cols(&bytes).unwrap_or(self.art_width));
+            let beside =
+                crate::backend::beside_rows(&self.info, img_cols, u32::from(self.cols), top);
+            let img_rows = usize::from(crate::backend::kitty_rows(&bytes).unwrap_or(1));
+            let below: Vec<String> = if beside.is_none() {
+                self.info
+                    .iter()
+                    .take(usize::from(height).saturating_sub(img_rows))
+                    .cloned()
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            return Ok(escape::pin_pixels_frame(
+                self.rows,
+                top,
+                height,
+                &bytes,
+                beside.as_deref(),
+                &below,
+            ));
         }
         let lines = frames::split_lines(&String::from_utf8_lossy(&bytes));
         let composed = self.composed(&lines);
