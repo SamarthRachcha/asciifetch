@@ -301,34 +301,36 @@ pub fn ffmpeg_args(
         "-vf".into(),
     ];
     if let Renderer::Mosaic { level } = &opts.renderer {
-        let (cols, rows) = mosaic_size(opts);
-        let px_w = u32::from(cols);
-        // Two pixels per tile row: chafa maps raster rows onto cells at
+        let (view_cols, view_rows) = mosaic_size(opts);
+        let (content_cols, content_rows) = mosaic_content(opts);
+        let px_w = u32::from(content_cols);
+        // Two pixels per content row: chafa maps raster rows onto cells at
         // 2px per cell row even with `--symbols solid`, so a 1px-per-row
-        // raster would fill only the top half of the frame and leave the
-        // bottom half blank. Chafa averages each pair into the tile's
-        // solid foreground colour.
-        let px_h = u32::from(rows) * 2;
+        // raster would fill only the top half of the frame. Chafa averages
+        // each pair into the tile's solid foreground colour.
+        let px_h = u32::from(content_rows) * 2;
         let base = format!(
             "scale={px_w}:{px_h}:force_original_aspect_ratio=decrease,format=rgb24,\
 pad={px_w}:{px_h}:(ow-iw)/2:0:color=black"
         );
+        // Magnify the content raster to the view with nearest neighbour so
+        // each content pixel becomes a flat block of identical tiles: the
+        // footprint stays full-width at every level while low levels keep
+        // their chunky tiles. Chafa's own upscale would interpolate.
+        let view_w = u32::from(view_cols);
+        let view_h = u32::from(view_rows) * 2;
+        let upscale = if px_w == view_w && px_h == view_h {
+            String::new()
+        } else {
+            format!(",scale={view_w}:{view_h}:flags=neighbor")
+        };
         let filter = match *level {
-            // Each level is one visible quantization step down from true
-            // colour, posterized without dithering: 8 = RGB222 (64
-            // colours), 16 = RGB332 (256), 32 = RGB565 (65k). An adaptive
-            // palette or a narrower step reads as true colour on these
-            // small rasters — and on already-paletted sources such as
-            // GIFs, where every frame holds at most 256 colours to begin
-            // with, only a fixed coarse cube changes anything.
             8 => format!(
-                "{base},lutrgb=r='trunc(val/64)*64+32':g='trunc(val/64)*64+32':b='trunc(val/64)*64+32'"
+                "{base},split[a][b];\
+[a]palettegen=max_colors=256:stats_mode=single[p];[b][p]paletteuse=dither=none{upscale}"
             ),
-            16 => format!(
-                "{base},lutrgb=r='trunc(val/32)*32+16':g='trunc(val/32)*32+16':b='trunc(val/64)*64+32'"
-            ),
-            32 => format!("{base},format=rgb565le,format=rgb24"),
-            _ => base,
+            16 => format!("{base},format=rgb565le,format=rgb24{upscale}"),
+            _ => format!("{base}{upscale}"),
         };
         match media.kind {
             MediaKind::Animated => args.push(format!("fps={},{filter}", fps_label(opts.fps))),
@@ -432,14 +434,15 @@ fn wide_size(opts: &RenderOptions) -> (u16, u16) {
     (clamp(width), clamp(height))
 }
 
-/// Tile grid `(cols, rows)` for the mosaic renderer. Every level draws at
-/// the same size: the requested width (the full terminal width unless
+/// Tile grid `(cols, rows)` for the mosaic renderer: the *view* every
+/// level shares. The requested width (the full terminal width unless
 /// `-W` narrows it), with rows following the source aspect at a 2:1 cell
 /// aspect. When the aspect rows would exceed the row cap (`-H`/height
 /// cap/terminal rows), the columns shrink to fit the cap at the source
 /// aspect instead of padding black bars inside the frame — the picture
-/// stays flush and undistorted, just narrower. The level picks the
-/// colour budget only (see `ffmpeg_args`).
+/// stays flush and undistorted, just narrower. What differs per level
+/// is the content sampling inside this view (see `mosaic_content`) and
+/// the colour budget (see `ffmpeg_args`).
 pub fn mosaic_size(opts: &RenderOptions) -> (u16, u16) {
     let fallback = || {
         (
@@ -476,6 +479,36 @@ pub fn mosaic_size(opts: &RenderOptions) -> (u16, u16) {
     )
 }
 
+/// Content grid `(cols, rows)` the mosaic raster is sampled at before
+/// being magnified into the view: a level-dependent fraction of the view
+/// width (with a floor so a narrow terminal still shows a picture),
+/// rows following the source aspect. Low levels sample few pixels, so
+/// their magnified tiles are visibly chunky; level 64 samples at the
+/// view itself.
+fn mosaic_content(opts: &RenderOptions) -> (u16, u16) {
+    let (view_cols, _view_rows) = mosaic_size(opts);
+    let level = match opts.renderer {
+        Renderer::Mosaic { level } => level,
+        _ => return (view_cols, _view_rows),
+    };
+    let (num, den, min_cols): (u32, u32, u16) = match level {
+        8 => (1, 4, 16),
+        16 => (1, 2, 20),
+        32 => (3, 4, 24),
+        _ => (1, 1, 32),
+    };
+    let cols = ((u32::from(view_cols) * num / den) as u16)
+        .max(min_cols)
+        .min(view_cols);
+    let src_w = u64::from(opts.src_w.max(1));
+    let src_h = u64::from(opts.src_h.max(1));
+    let rows = (u64::from(cols) * src_h + src_w) / (2 * src_w);
+    (
+        cols,
+        u16::try_from(rows.clamp(1, u64::from(u16::MAX))).unwrap_or(u16::MAX),
+    )
+}
+
 /// Cell box for the pixels renderer: `(cols, rows)`.
 ///
 /// `rows` is the explicit `-H` when given, else the caller's `max_rows`
@@ -506,7 +539,10 @@ pub(crate) const PIXELS_ENCODER_VERSION: &str = "asciifetch-kitty-png-4";
 /// 2px per cell row even for `solid`; a 1px raster half-filled frames).
 /// `mosaic-5`: the colour ladder is re-spaced so every level is a visible
 /// quantization step (8 = RGB222, 16 = RGB332, 32 = RGB565, 64 = true).
-const MOSAIC_ENCODER_VERSION: &str = "mosaic-5";
+/// `mosaic-6`: levels also step the content density (¼/½/¾/full of the
+/// view, neighbour-magnified to fill it) with the example's colour
+/// mapping restored (adaptive 256 / RGB565 / true / true).
+const MOSAIC_ENCODER_VERSION: &str = "mosaic-6";
 
 /// One kitty-graphics transmission blob for a padded PNG frame.
 ///
@@ -954,9 +990,10 @@ mod tests {
             .unwrap();
         assert_eq!(
             vf,
-            "fps=30,scale=48:48:force_original_aspect_ratio=decrease,format=rgb24,\
-pad=48:48:(ow-iw)/2:0:color=black,\
-lutrgb=r='trunc(val/64)*64+32':g='trunc(val/64)*64+32':b='trunc(val/64)*64+32'"
+            "fps=30,scale=16:16:force_original_aspect_ratio=decrease,format=rgb24,\
+pad=16:16:(ow-iw)/2:0:color=black,split[a][b];\
+[a]palettegen=max_colors=256:stats_mode=single[p];[b][p]paletteuse=dither=none,\
+scale=48:48:flags=neighbor"
         );
 
         o.renderer = Renderer::Mosaic { level: 16 };
@@ -971,8 +1008,12 @@ lutrgb=r='trunc(val/64)*64+32':g='trunc(val/64)*64+32':b='trunc(val/64)*64+32'"
             .find(|w| w[0] == "-vf")
             .map(|w| w[1].clone())
             .unwrap();
-        assert!(vf.contains("trunc(val/32)"), "{vf}");
-        assert!(!vf.contains("rgb565le"), "{vf}");
+        assert!(
+            vf.contains("scale=24:24:force_original_aspect_ratio=decrease"),
+            "{vf}"
+        );
+        assert!(vf.contains("rgb565le"), "{vf}");
+        assert!(vf.contains("scale=48:48:flags=neighbor"), "{vf}");
 
         o.renderer = Renderer::Mosaic { level: 32 };
         let a = ffmpeg_args(
@@ -986,8 +1027,15 @@ lutrgb=r='trunc(val/64)*64+32':g='trunc(val/64)*64+32':b='trunc(val/64)*64+32'"
             .find(|w| w[0] == "-vf")
             .map(|w| w[1].clone())
             .unwrap();
-        assert!(vf.contains("rgb565le"), "{vf}");
-        assert!(!vf.contains("lutrgb"), "{vf}");
+        assert!(
+            vf.contains("scale=36:36:force_original_aspect_ratio=decrease"),
+            "{vf}"
+        );
+        assert!(
+            !vf.contains("palettegen") && !vf.contains("rgb565le"),
+            "{vf}"
+        );
+        assert!(vf.contains("scale=48:48:flags=neighbor"), "{vf}");
 
         o.renderer = Renderer::Mosaic { level: 64 };
         let a = ffmpeg_args(
@@ -1001,7 +1049,11 @@ lutrgb=r='trunc(val/64)*64+32':g='trunc(val/64)*64+32':b='trunc(val/64)*64+32'"
             .find(|w| w[0] == "-vf")
             .map(|w| w[1].clone())
             .unwrap();
-        assert!(!vf.contains("lutrgb") && !vf.contains("rgb565le"), "{vf}");
+        assert!(
+            !vf.contains("palettegen") && !vf.contains("rgb565le"),
+            "{vf}"
+        );
+        assert!(!vf.contains("neighbor"), "{vf}");
         assert!(vf.starts_with("fps=30,"), "{vf}");
 
         let a = ffmpeg_args(
@@ -2009,6 +2061,23 @@ lutrgb=r='trunc(val/64)*64+32':g='trunc(val/64)*64+32':b='trunc(val/64)*64+32'"
     }
 
     #[test]
+    fn mosaic_content_follows_the_density_ladder() {
+        // The view (footprint) is level-independent; the content grid the
+        // raster is sampled at is not: coarser levels sample fewer pixels
+        // and let the neighbour upscale magnify them into chunky tiles.
+        let mut o = opts(80);
+        for (level, cols, rows) in [(8u8, 20u16, 4u16), (16, 40, 8), (32, 60, 13), (64, 80, 17)] {
+            o.renderer = Renderer::Mosaic { level };
+            assert_eq!(mosaic_content(&o), (cols, rows), "level {level}");
+        }
+
+        // Narrow views keep a minimum content size so a picture remains.
+        let mut o = opts(30);
+        o.renderer = Renderer::Mosaic { level: 8 };
+        assert_eq!(mosaic_content(&o), (16, 3));
+    }
+
+    #[test]
     fn mosaic_size_clamps_and_respects_the_row_cap() {
         let mut o = opts(30);
         o.renderer = Renderer::Mosaic { level: 64 };
@@ -2042,7 +2111,7 @@ lutrgb=r='trunc(val/64)*64+32':g='trunc(val/64)*64+32':b='trunc(val/64)*64+32'"
         o.renderer = Renderer::Mosaic { level: 8 };
         let eight = o.fingerprint();
         assert!(
-            eight.contains("renderer=mosaic;level=8;enc=mosaic-5;size=80x17"),
+            eight.contains("renderer=mosaic;level=8;enc=mosaic-6;size=80x17"),
             "{eight}"
         );
         o.renderer = Renderer::Mosaic { level: 16 };

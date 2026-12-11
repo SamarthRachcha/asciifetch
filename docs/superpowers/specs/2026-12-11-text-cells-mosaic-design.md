@@ -274,3 +274,10 @@ level is a visible quantization step — 8 = RGB222 (64 colours),
 imperceptible between steps, especially on already-paletted sources
 such as GIFs. Encoder tag `mosaic-5` (mosaic-4 was the raster-height
 fix).
+
+Fourth amendment (same day): levels also step the *content density*
+inside the always-full-width footprint — ¼/½/¾/full of the view width,
+neighbour-magnified to fill it — restoring the prototype ladder's
+visible tile-size steps, with its colour mapping (adaptive 256 /
+RGB565 / true / true). Colour-only steps were imperceptible on
+already-paletted sources. Encoder tag `mosaic-6`.

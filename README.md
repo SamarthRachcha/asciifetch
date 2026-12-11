@@ -329,24 +329,24 @@ Scope notes:
 pinned, `--strip`, and `--full`.
 
 ```bash
-asciifetch photo.png --mosaic 8       # 64 colours, heavily posterized
-asciifetch clip.mp4 --mosaic 32       # pinned, 65k colours
+asciifetch photo.png --mosaic 8       # chunky tiles, 256 colours
+asciifetch clip.mp4 --mosaic 32       # pinned, true colour
 asciifetch clip.mp4 --mosaic 64 --full
 ```
 
-Every level draws at the same size — the full terminal width (or
-`-W/--width`), flush left, with rows following the source aspect at a 2:1
-cell aspect. When the aspect rows would exceed the terminal height (or
-`-H/--height`), the picture narrows to fit at its own aspect instead of
-padding black bars inside the frame. The level picks the colour budget
-only, one visible quantization step per level (no dithering):
+Every level fills the same footprint — the full terminal width (or
+`-W/--width`), flush left, rows following the source aspect at a 2:1
+cell aspect (narrowing to fit `-H/--height` or the terminal height when
+needed). What the level changes is how finely the picture is sampled
+inside that footprint — low levels magnify few samples into chunky
+tiles — and the colour budget:
 
-| level | colours |
-|-------|---------|
-| 8     | 64 (RGB222 cube) |
-| 16    | 256 (RGB332 cube) |
-| 32    | 65,536 (RGB565) |
-| 64    | true colour |
+| level | sampling | colours |
+|-------|----------|---------|
+| 8     | ¼ of the width | 256, palette sampled from the frame |
+| 16    | ½ | 65,536 (RGB565) |
+| 32    | ¾ | true colour |
+| 64    | full | true colour |
 
 Tiles use the foreground colour only (no background paint), so terminal
 settings that blend cell backgrounds — such as Ghostty's
