@@ -92,6 +92,7 @@ fn run(mut args: cli::Args) -> anyhow::Result<i32> {
         args.braille,
         args.grayscale,
         args.pixels,
+        args.mosaic,
     ) {
         Ok(renderer) => renderer,
         Err(message) => {
@@ -99,7 +100,7 @@ fn run(mut args: cli::Args) -> anyhow::Result<i32> {
             return Ok(2);
         }
     };
-    if matches!(renderer, render::Renderer::Chafa { .. }) && backend::which("chafa").is_none() {
+    if renderer.uses_chafa() && backend::which("chafa").is_none() {
         eprintln!("asciifetch: {}", render::CHAFA_HINT);
         return Ok(1);
     }

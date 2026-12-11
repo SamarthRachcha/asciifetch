@@ -53,6 +53,10 @@ pub enum Renderer {
     },
     /// Real-pixel frames via chafa's kitty-graphics format (`--pixels`).
     Pixels,
+    /// Chunky half-block tiles at a fidelity level (`--mosaic`).
+    Mosaic {
+        level: u8,
+    },
 }
 
 impl Renderer {
@@ -60,7 +64,7 @@ impl Renderer {
     pub fn program(&self) -> &'static str {
         match self {
             Renderer::Converter => "ascii-image-converter",
-            Renderer::Chafa { .. } | Renderer::Pixels => "chafa",
+            Renderer::Chafa { .. } | Renderer::Pixels | Renderer::Mosaic { .. } => "chafa",
         }
     }
 
@@ -68,8 +72,13 @@ impl Renderer {
     pub fn version_args(&self) -> &'static [&'static str] {
         match self {
             Renderer::Converter => &["--version"],
-            Renderer::Chafa { .. } | Renderer::Pixels => &["--version"],
+            Renderer::Chafa { .. } | Renderer::Pixels | Renderer::Mosaic { .. } => &["--version"],
         }
+    }
+
+    /// Whether this renderer needs chafa on PATH.
+    pub fn uses_chafa(&self) -> bool {
+        matches!(self, Renderer::Chafa { .. } | Renderer::Mosaic { .. })
     }
 }
 
@@ -85,7 +94,32 @@ pub fn resolve_renderer(
     braille: bool,
     grayscale: bool,
     pixels: bool,
+    mosaic: Option<u8>,
 ) -> Result<Renderer, String> {
+    if let Some(level) = mosaic {
+        if pixels {
+            return Err("--mosaic cannot be combined with --pixels".to_string());
+        }
+        if matches!(choice, RendererChoice::Converter) {
+            return Err(
+                "--mosaic needs the chafa renderer; drop --renderer converter or use --renderer chafa"
+                    .to_string(),
+            );
+        }
+        if symbols.is_some() {
+            return Err("--mosaic cannot be combined with --symbols".to_string());
+        }
+        if has_ramp {
+            return Err("--mosaic cannot be combined with --chars/--map".to_string());
+        }
+        if braille {
+            return Err("--mosaic cannot be combined with --braille".to_string());
+        }
+        if grayscale {
+            return Err("--mosaic cannot be combined with --grayscale".to_string());
+        }
+        return Ok(Renderer::Mosaic { level });
+    }
     if pixels && matches!(choice, RendererChoice::Converter) {
         return Err(
             "--pixels needs the chafa renderer; drop --renderer converter or use --renderer chafa"
@@ -187,6 +221,10 @@ impl RenderOptions {
                     u32::from(cols) * u32::from(self.cell_px_w),
                     u32::from(rows) * u32::from(self.cell_px_h),
                 )
+            }
+            Renderer::Mosaic { level } => {
+                let (cols, rows) = mosaic_size(self);
+                format!("renderer=mosaic;level={level};enc=mosaic-1;size={cols}x{rows}")
             }
             Renderer::Chafa { symbols, color } => {
                 let (width, height, _) = chafa_size(self);
@@ -347,6 +385,52 @@ fn wide_size(opts: &RenderOptions) -> (u16, u16) {
     (clamp(width), clamp(height))
 }
 
+/// Column count for a level: a fraction of the available width, with a floor
+/// so a narrow terminal still shows a picture, and never more than the width.
+fn mosaic_columns(level: u8, available: u16) -> u16 {
+    let available = available.max(1);
+    let (num, den, min_cols): (u32, u32, u16) = match level {
+        8 => (1, 4, 16),
+        16 => (1, 2, 20),
+        32 => (3, 4, 24),
+        _ => (1, 1, 32),
+    };
+    let scaled = (u32::from(available) * num / den) as u16;
+    scaled.max(min_cols).min(available)
+}
+
+/// Tile grid `(cols, rows)` for the mosaic renderer. One tile is one cell
+/// horizontally and a half cell vertically, so rows follow the source aspect
+/// at a 2:1 cell aspect and are capped by `-H`/height cap/terminal rows.
+pub fn mosaic_size(opts: &RenderOptions) -> (u16, u16) {
+    let fallback = || {
+        (
+            opts.cols.max(1),
+            opts.rows
+                .or(opts.height_cap)
+                .unwrap_or(opts.max_rows)
+                .max(1),
+        )
+    };
+    let Renderer::Mosaic { level } = &opts.renderer else {
+        return fallback();
+    };
+    let cols = mosaic_columns(*level, opts.cols);
+    let src_w = u64::from(opts.src_w.max(1));
+    let src_h = u64::from(opts.src_h.max(1));
+    let by_aspect = (u64::from(cols) * src_h + src_w) / (2 * src_w);
+    let cap = u64::from(
+        opts.rows
+            .or(opts.height_cap)
+            .unwrap_or(opts.max_rows)
+            .max(1),
+    );
+    (
+        cols,
+        u16::try_from(by_aspect.clamp(1, cap)).unwrap_or(u16::MAX),
+    )
+}
+
 /// Cell box for the pixels renderer: `(cols, rows)`.
 ///
 /// `rows` is the explicit `-H` when given, else the caller's `max_rows`
@@ -451,7 +535,13 @@ fn base64_encode(data: &[u8]) -> String {
 /// the terminal region. `--stretch` is used only when the caller asked for an
 /// exact row count.
 pub fn chafa_args(frame: &Path, opts: &RenderOptions) -> Vec<String> {
-    let (width, height, stretch) = chafa_size(opts);
+    let (width, height, stretch) = match &opts.renderer {
+        Renderer::Mosaic { .. } => {
+            let (cols, rows) = mosaic_size(opts);
+            (cols, rows, true)
+        }
+        _ => chafa_size(opts),
+    };
     let mut args = vec![
         frame.to_string_lossy().into_owned(),
         "-f".into(),
@@ -577,7 +667,7 @@ pub fn render_into(
             let program = opts.renderer.program();
             let args = match opts.renderer {
                 Renderer::Converter => converter_args(png, opts),
-                Renderer::Chafa { .. } => chafa_args(png, opts),
+                Renderer::Chafa { .. } | Renderer::Mosaic { .. } => chafa_args(png, opts),
                 Renderer::Pixels => unreachable!("pixels handled above"),
             };
             let output = Command::new(program)
@@ -680,6 +770,11 @@ pub(crate) fn tool_versions(renderer: &Renderer) -> Result<(String, String)> {
 fn renderer_version(renderer: &Renderer) -> Result<String> {
     match renderer {
         Renderer::Pixels => Ok(PIXELS_ENCODER_VERSION.to_string()),
+        Renderer::Mosaic { .. } => {
+            let version =
+                tool_version("chafa", &["--version"]).with_context(|| CHAFA_HINT.to_string())?;
+            Ok(format!("{version};mosaic-1"))
+        }
         _ => tool_version(renderer.program(), renderer.version_args())
             .with_context(|| renderer_hint(renderer)),
     }
@@ -688,7 +783,7 @@ fn renderer_version(renderer: &Renderer) -> Result<String> {
 /// Install hint for a renderer that could not be started.
 fn renderer_hint(renderer: &Renderer) -> String {
     match renderer {
-        Renderer::Chafa { .. } => CHAFA_HINT.to_string(),
+        Renderer::Chafa { .. } | Renderer::Mosaic { .. } => CHAFA_HINT.to_string(),
         Renderer::Pixels => PIXELS_ENCODER_VERSION.to_string(),
         Renderer::Converter => "ascii-image-converter is required for rendering".to_string(),
     }
@@ -1278,7 +1373,7 @@ mod tests {
     #[test]
     fn renderer_resolution_follows_the_flags() {
         assert_eq!(
-            resolve_renderer(RendererChoice::Auto, None, false, false, false, false).unwrap(),
+            resolve_renderer(RendererChoice::Auto, None, false, false, false, false, None).unwrap(),
             Renderer::Converter
         );
         assert_eq!(
@@ -1288,7 +1383,8 @@ mod tests {
                 false,
                 false,
                 false,
-                false
+                false,
+                None
             )
             .unwrap(),
             Renderer::Chafa {
@@ -1297,36 +1393,54 @@ mod tests {
             }
         );
         assert_eq!(
-            resolve_renderer(RendererChoice::Chafa, None, false, false, false, false).unwrap(),
+            resolve_renderer(
+                RendererChoice::Chafa,
+                None,
+                false,
+                false,
+                false,
+                false,
+                None
+            )
+            .unwrap(),
             Renderer::Chafa {
                 symbols: None,
                 color: true
             }
         );
         assert_eq!(
-            resolve_renderer(RendererChoice::Chafa, None, false, true, false, false).unwrap(),
+            resolve_renderer(RendererChoice::Chafa, None, false, true, false, false, None).unwrap(),
             Renderer::Chafa {
                 symbols: Some("braille".into()),
                 color: false
             }
         );
         assert_eq!(
-            resolve_renderer(RendererChoice::Chafa, None, false, false, true, false).unwrap(),
+            resolve_renderer(RendererChoice::Chafa, None, false, false, true, false, None).unwrap(),
             Renderer::Chafa {
                 symbols: None,
                 color: false
             }
         );
         assert_eq!(
-            resolve_renderer(RendererChoice::Converter, None, false, false, false, false).unwrap(),
+            resolve_renderer(
+                RendererChoice::Converter,
+                None,
+                false,
+                false,
+                false,
+                false,
+                None
+            )
+            .unwrap(),
             Renderer::Converter
         );
     }
 
     #[test]
     fn renderer_resolution_rejects_ramp_and_converter_conflicts() {
-        let ramp =
-            resolve_renderer(RendererChoice::Chafa, None, true, false, false, false).unwrap_err();
+        let ramp = resolve_renderer(RendererChoice::Chafa, None, true, false, false, false, None)
+            .unwrap_err();
         assert!(ramp.contains("--chars"), "{ramp}");
         assert!(ramp.contains("--symbols"), "{ramp}");
 
@@ -1337,6 +1451,7 @@ mod tests {
             false,
             false,
             false,
+            None,
         )
         .unwrap_err();
         assert!(converter.contains("--renderer"), "{converter}");
@@ -1348,6 +1463,7 @@ mod tests {
             false,
             false,
             false,
+            None,
         )
         .unwrap_err();
         assert!(auto.contains("--chars"), "{auto}");
@@ -1356,19 +1472,26 @@ mod tests {
     #[test]
     fn renderer_resolution_handles_pixels() {
         assert_eq!(
-            resolve_renderer(RendererChoice::Auto, None, false, false, false, true).unwrap(),
+            resolve_renderer(RendererChoice::Auto, None, false, false, false, true, None).unwrap(),
             Renderer::Pixels
         );
         assert_eq!(
-            resolve_renderer(RendererChoice::Chafa, None, false, false, false, true).unwrap(),
+            resolve_renderer(RendererChoice::Chafa, None, false, false, false, true, None).unwrap(),
             Renderer::Pixels
         );
-        let converter =
-            resolve_renderer(RendererChoice::Converter, None, false, false, false, true)
-                .unwrap_err();
+        let converter = resolve_renderer(
+            RendererChoice::Converter,
+            None,
+            false,
+            false,
+            false,
+            true,
+            None,
+        )
+        .unwrap_err();
         assert!(converter.contains("--pixels"), "{converter}");
-        let ramp =
-            resolve_renderer(RendererChoice::Auto, None, true, false, false, true).unwrap_err();
+        let ramp = resolve_renderer(RendererChoice::Auto, None, true, false, false, true, None)
+            .unwrap_err();
         assert!(ramp.contains("--chars"), "{ramp}");
     }
 
@@ -1628,5 +1751,135 @@ mod tests {
         assert!(staging.join("frames/000001.ansi").exists());
         assert!(!staging.join("frames/999999.ansi").exists());
         assert!(!staging.join("png").exists());
+    }
+
+    #[test]
+    fn mosaic_levels_resolve_to_the_mosaic_renderer() {
+        for level in [8u8, 16, 32, 64] {
+            let r = resolve_renderer(
+                RendererChoice::Auto,
+                None,
+                false,
+                false,
+                false,
+                false,
+                Some(level),
+            )
+            .unwrap();
+            assert_eq!(r, Renderer::Mosaic { level });
+        }
+        assert_eq!(
+            resolve_renderer(RendererChoice::Auto, None, false, false, false, false, None).unwrap(),
+            Renderer::Converter
+        );
+    }
+
+    #[test]
+    fn mosaic_conflicts_are_usage_errors() {
+        let call =
+            |symbols: Option<&str>, ramp: bool, braille: bool, grayscale: bool, pixels: bool| {
+                resolve_renderer(
+                    RendererChoice::Auto,
+                    symbols,
+                    ramp,
+                    braille,
+                    grayscale,
+                    pixels,
+                    Some(8),
+                )
+            };
+        assert!(
+            call(None, false, false, false, true)
+                .unwrap_err()
+                .contains("--pixels")
+        );
+        assert!(
+            call(Some("block"), false, false, false, false)
+                .unwrap_err()
+                .contains("--symbols")
+        );
+        assert!(
+            call(None, true, false, false, false)
+                .unwrap_err()
+                .contains("--chars")
+        );
+        assert!(
+            call(None, false, true, false, false)
+                .unwrap_err()
+                .contains("--braille")
+        );
+        assert!(
+            call(None, false, false, true, false)
+                .unwrap_err()
+                .contains("--grayscale")
+        );
+        let err = resolve_renderer(
+            RendererChoice::Converter,
+            None,
+            false,
+            false,
+            false,
+            false,
+            Some(8),
+        )
+        .unwrap_err();
+        assert!(err.contains("--mosaic needs the chafa renderer"), "{err}");
+    }
+
+    #[test]
+    fn mosaic_size_follows_the_ladder() {
+        let mut o = opts(80);
+        for (level, cols, rows) in [(8u8, 20u16, 4u16), (16, 40, 8), (32, 60, 13), (64, 80, 17)] {
+            o.renderer = Renderer::Mosaic { level };
+            assert_eq!(mosaic_size(&o), (cols, rows), "level {level}");
+        }
+    }
+
+    #[test]
+    fn mosaic_size_clamps_and_respects_the_row_cap() {
+        let mut o = opts(30);
+        o.renderer = Renderer::Mosaic { level: 64 };
+        assert_eq!(mosaic_size(&o).0, 30, "never wider than the terminal");
+        o.renderer = Renderer::Mosaic { level: 8 };
+        assert_eq!(mosaic_size(&o).0, 16, "8-bit keeps its minimum columns");
+
+        let mut o = opts(80);
+        o.renderer = Renderer::Mosaic { level: 64 };
+        o.height_cap = Some(8);
+        assert_eq!(mosaic_size(&o).1, 8, "row cap wins over aspect");
+
+        let mut o = opts(80);
+        o.src_w = 1080;
+        o.src_h = 2560;
+        o.renderer = Renderer::Mosaic { level: 64 };
+        assert_eq!(
+            mosaic_size(&o),
+            (80, 24),
+            "portrait sources stay within the terminal rows"
+        );
+    }
+
+    #[test]
+    fn mosaic_fingerprint_tracks_level_and_size() {
+        let mut o = opts(80);
+        o.renderer = Renderer::Mosaic { level: 8 };
+        let eight = o.fingerprint();
+        assert!(
+            eight.contains("renderer=mosaic;level=8;enc=mosaic-1;size=20x4"),
+            "{eight}"
+        );
+        o.renderer = Renderer::Mosaic { level: 16 };
+        assert_ne!(eight, o.fingerprint());
+        o.renderer = Renderer::Mosaic { level: 8 };
+        assert_eq!(eight, o.fingerprint());
+    }
+
+    #[test]
+    fn mosaic_uses_chafa_and_reports_its_version() {
+        let r = Renderer::Mosaic { level: 8 };
+        assert_eq!(r.program(), "chafa");
+        assert!(r.uses_chafa());
+        assert!(!Renderer::Converter.uses_chafa());
+        assert!(!Renderer::Pixels.uses_chafa());
     }
 }

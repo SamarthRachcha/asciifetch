@@ -48,6 +48,7 @@ fn help_lists_every_documented_flag() {
         "--renderer <",
         "--symbols <",
         "--pixels",
+        "--mosaic <",
     ] {
         assert!(s.contains(flag), "help did not mention `{flag}`:\n{s}");
     }
@@ -171,6 +172,38 @@ fn chafa_flags_conflict_as_documented() {
             String::from_utf8_lossy(&out.stderr)
         );
     }
+}
+
+#[test]
+fn mosaic_flags_conflict_as_documented() {
+    for args in [
+        vec!["example.mp4", "--mosaic", "8", "--pixels"],
+        vec!["example.mp4", "--mosaic", "8", "--symbols", "block"],
+        vec!["example.mp4", "--mosaic", "8", "-m", " .#"],
+        vec!["example.mp4", "--mosaic", "8", "--chars", "kanji"],
+        vec!["example.mp4", "--mosaic", "8", "-b"],
+        vec!["example.mp4", "--mosaic", "8", "-g"],
+        vec!["example.mp4", "--mosaic", "8", "--renderer", "converter"],
+    ] {
+        let out = bin().args(&args).output().unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "expected a usage error for {args:?}:\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}
+
+#[test]
+fn an_invalid_mosaic_level_is_a_usage_error() {
+    let out = bin()
+        .args(["example.mp4", "--mosaic", "12"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("8, 16, 32, 64"), "{err}");
 }
 
 #[test]

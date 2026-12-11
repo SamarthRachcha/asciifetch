@@ -92,6 +92,15 @@ pub struct Args {
     #[arg(long, conflicts_with_all = ["map", "chars", "symbols", "braille"])]
     pub pixels: bool,
 
+    /// Mosaic mode: chunky half-block tiles at an 8/16/32/64 fidelity level
+    #[arg(
+        long,
+        value_name = "LEVEL",
+        value_parser = parse_mosaic_level,
+        conflicts_with_all = ["pixels", "map", "chars", "symbols", "braille", "grayscale"]
+    )]
+    pub mosaic: Option<u8>,
+
     /// System-info refresh period in milliseconds
     #[arg(long = "info-interval", value_name = "MS", default_value_t = 1000)]
     pub info_interval_ms: u32,
@@ -192,6 +201,14 @@ fn parse_fps(raw: &str) -> Result<f32, String> {
         ));
     }
     Ok(fps)
+}
+
+/// Accept only the documented mosaic levels; anything else is a usage error.
+fn parse_mosaic_level(raw: &str) -> Result<u8, String> {
+    match raw {
+        "8" | "16" | "32" | "64" => Ok(raw.parse().expect("matched numeric literal")),
+        _ => Err("mosaic level must be one of 8, 16, 32, 64".to_string()),
+    }
 }
 
 #[cfg(test)]
