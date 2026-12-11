@@ -314,13 +314,20 @@ pub fn ffmpeg_args(
 pad={px_w}:{px_h}:(ow-iw)/2:0:color=black"
         );
         let filter = match *level {
-            // 8-bit colour as a fixed RGB332 cube (3/3/2 bits), posterized
-            // without dithering: an adaptive 256-colour palette is nearly
-            // lossless on these small rasters and reads as true colour.
+            // Each level is one visible quantization step down from true
+            // colour, posterized without dithering: 8 = RGB222 (64
+            // colours), 16 = RGB332 (256), 32 = RGB565 (65k). An adaptive
+            // palette or a narrower step reads as true colour on these
+            // small rasters — and on already-paletted sources such as
+            // GIFs, where every frame holds at most 256 colours to begin
+            // with, only a fixed coarse cube changes anything.
             8 => format!(
+                "{base},lutrgb=r='trunc(val/64)*64+32':g='trunc(val/64)*64+32':b='trunc(val/64)*64+32'"
+            ),
+            16 => format!(
                 "{base},lutrgb=r='trunc(val/32)*32+16':g='trunc(val/32)*32+16':b='trunc(val/64)*64+32'"
             ),
-            16 => format!("{base},format=rgb565le,format=rgb24"),
+            32 => format!("{base},format=rgb565le,format=rgb24"),
             _ => base,
         };
         match media.kind {
@@ -497,7 +504,9 @@ pub(crate) const PIXELS_ENCODER_VERSION: &str = "asciifetch-kitty-png-4";
 /// rather than padding black bars).
 /// `mosaic-4`: raster restored to two pixels per tile row (chafa maps
 /// 2px per cell row even for `solid`; a 1px raster half-filled frames).
-const MOSAIC_ENCODER_VERSION: &str = "mosaic-4";
+/// `mosaic-5`: the colour ladder is re-spaced so every level is a visible
+/// quantization step (8 = RGB222, 16 = RGB332, 32 = RGB565, 64 = true).
+const MOSAIC_ENCODER_VERSION: &str = "mosaic-5";
 
 /// One kitty-graphics transmission blob for a padded PNG frame.
 ///
@@ -947,7 +956,7 @@ mod tests {
             vf,
             "fps=30,scale=48:48:force_original_aspect_ratio=decrease,format=rgb24,\
 pad=48:48:(ow-iw)/2:0:color=black,\
-lutrgb=r='trunc(val/32)*32+16':g='trunc(val/32)*32+16':b='trunc(val/64)*64+32'"
+lutrgb=r='trunc(val/64)*64+32':g='trunc(val/64)*64+32':b='trunc(val/64)*64+32'"
         );
 
         o.renderer = Renderer::Mosaic { level: 16 };
@@ -962,10 +971,25 @@ lutrgb=r='trunc(val/32)*32+16':g='trunc(val/32)*32+16':b='trunc(val/64)*64+32'"
             .find(|w| w[0] == "-vf")
             .map(|w| w[1].clone())
             .unwrap();
+        assert!(vf.contains("trunc(val/32)"), "{vf}");
+        assert!(!vf.contains("rgb565le"), "{vf}");
+
+        o.renderer = Renderer::Mosaic { level: 32 };
+        let a = ffmpeg_args(
+            Path::new("/v.mp4"),
+            Path::new("/o/%06d.png"),
+            &animated_info(30.0),
+            &o,
+        );
+        let vf = a
+            .windows(2)
+            .find(|w| w[0] == "-vf")
+            .map(|w| w[1].clone())
+            .unwrap();
         assert!(vf.contains("rgb565le"), "{vf}");
         assert!(!vf.contains("lutrgb"), "{vf}");
 
-        o.renderer = Renderer::Mosaic { level: 32 };
+        o.renderer = Renderer::Mosaic { level: 64 };
         let a = ffmpeg_args(
             Path::new("/v.mp4"),
             Path::new("/o/%06d.png"),
@@ -2018,7 +2042,7 @@ lutrgb=r='trunc(val/32)*32+16':g='trunc(val/32)*32+16':b='trunc(val/64)*64+32'"
         o.renderer = Renderer::Mosaic { level: 8 };
         let eight = o.fingerprint();
         assert!(
-            eight.contains("renderer=mosaic;level=8;enc=mosaic-4;size=80x17"),
+            eight.contains("renderer=mosaic;level=8;enc=mosaic-5;size=80x17"),
             "{eight}"
         );
         o.renderer = Renderer::Mosaic { level: 16 };

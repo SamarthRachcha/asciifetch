@@ -329,8 +329,8 @@ Scope notes:
 pinned, `--strip`, and `--full`.
 
 ```bash
-asciifetch photo.png --mosaic 8       # 256 colours
-asciifetch clip.mp4 --mosaic 16       # pinned, 65k colours
+asciifetch photo.png --mosaic 8       # 64 colours, heavily posterized
+asciifetch clip.mp4 --mosaic 32       # pinned, 65k colours
 asciifetch clip.mp4 --mosaic 64 --full
 ```
 
@@ -339,19 +339,18 @@ Every level draws at the same size — the full terminal width (or
 cell aspect. When the aspect rows would exceed the terminal height (or
 `-H/--height`), the picture narrows to fit at its own aspect instead of
 padding black bars inside the frame. The level picks the colour budget
-only:
+only, one visible quantization step per level (no dithering):
 
 | level | colours |
 |-------|---------|
-| 8     | 8-bit (256 colours, fixed RGB332 cube — visibly posterized) |
-| 16    | 16-bit (65,536, RGB565) |
-| 32    | true colour |
+| 8     | 64 (RGB222 cube) |
+| 16    | 256 (RGB332 cube) |
+| 32    | 65,536 (RGB565) |
 | 64    | true colour |
 
-32 and 64 therefore render identically; both are kept for symmetry with
-the colour ladder. Tiles use the foreground colour only (no background
-paint), so terminal settings that blend cell backgrounds — such as
-Ghostty's `background-opacity-cells` — cannot stripe the picture.
+Tiles use the foreground colour only (no background paint), so terminal
+settings that blend cell backgrounds — such as Ghostty's
+`background-opacity-cells` — cannot stripe the picture.
 
 Needs chafa (the same optional dependency as `--symbols`). Conflicts with
 `--pixels`, `--symbols`, `--chars`, `-m/--map`, `-b/--braille`, `-g`, and

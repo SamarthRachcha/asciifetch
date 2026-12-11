@@ -266,3 +266,11 @@ width (except `--strip`, where the info column needs its room) and, when
 the row cap binds, shrinks its columns to fit at the source aspect
 rather than padding black bars inside the frame. Encoder tag
 `mosaic-3`.
+
+Third amendment (same day): the colour ladder is re-spaced so every
+level is a visible quantization step — 8 = RGB222 (64 colours),
+16 = RGB332 (256), 32 = RGB565, 64 = true colour. The previous mapping
+(8 = adaptive/RGB332 palette, 16 = RGB565, 32 = 64 = true colour) was
+imperceptible between steps, especially on already-paletted sources
+such as GIFs. Encoder tag `mosaic-5` (mosaic-4 was the raster-height
+fix).
