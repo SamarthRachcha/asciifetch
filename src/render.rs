@@ -303,17 +303,22 @@ pub fn ffmpeg_args(
     if let Renderer::Mosaic { level } = &opts.renderer {
         let (cols, rows) = mosaic_size(opts);
         let px_w = u32::from(cols);
-        let px_h = u32::from(rows);
-        // One pixel per tile: chafa's `solid` glyph paints the whole cell in
-        // the foreground colour, so tiles carry no background paint at all.
+        // Two pixels per tile row: chafa maps raster rows onto cells at
+        // 2px per cell row even with `--symbols solid`, so a 1px-per-row
+        // raster would fill only the top half of the frame and leave the
+        // bottom half blank. Chafa averages each pair into the tile's
+        // solid foreground colour.
+        let px_h = u32::from(rows) * 2;
         let base = format!(
             "scale={px_w}:{px_h}:force_original_aspect_ratio=decrease,format=rgb24,\
 pad={px_w}:{px_h}:(ow-iw)/2:0:color=black"
         );
         let filter = match *level {
+            // 8-bit colour as a fixed RGB332 cube (3/3/2 bits), posterized
+            // without dithering: an adaptive 256-colour palette is nearly
+            // lossless on these small rasters and reads as true colour.
             8 => format!(
-                "{base},split[a][b];\
-[a]palettegen=max_colors=256:stats_mode=single[p];[b][p]paletteuse=dither=none"
+                "{base},lutrgb=r='trunc(val/32)*32+16':g='trunc(val/32)*32+16':b='trunc(val/64)*64+32'"
             ),
             16 => format!("{base},format=rgb565le,format=rgb24"),
             _ => base,
@@ -421,9 +426,13 @@ fn wide_size(opts: &RenderOptions) -> (u16, u16) {
 }
 
 /// Tile grid `(cols, rows)` for the mosaic renderer. Every level draws at
-/// the default size — the resolved width — with rows following the source
-/// aspect at a 2:1 cell aspect, capped by `-H`/height cap/terminal rows.
-/// The level picks the colour budget only (see `ffmpeg_args`).
+/// the same size: the requested width (the full terminal width unless
+/// `-W` narrows it), with rows following the source aspect at a 2:1 cell
+/// aspect. When the aspect rows would exceed the row cap (`-H`/height
+/// cap/terminal rows), the columns shrink to fit the cap at the source
+/// aspect instead of padding black bars inside the frame — the picture
+/// stays flush and undistorted, just narrower. The level picks the
+/// colour budget only (see `ffmpeg_args`).
 pub fn mosaic_size(opts: &RenderOptions) -> (u16, u16) {
     let fallback = || {
         (
@@ -437,19 +446,26 @@ pub fn mosaic_size(opts: &RenderOptions) -> (u16, u16) {
     let Renderer::Mosaic { .. } = &opts.renderer else {
         return fallback();
     };
-    let cols = opts.cols.max(1);
+    let want_cols = u64::from(opts.cols.max(1));
     let src_w = u64::from(opts.src_w.max(1));
     let src_h = u64::from(opts.src_h.max(1));
-    let by_aspect = (u64::from(cols) * src_h + src_w) / (2 * src_w);
     let cap = u64::from(
         opts.rows
             .or(opts.height_cap)
             .unwrap_or(opts.max_rows)
             .max(1),
     );
+    let aspect_rows = |cols: u64| (cols * src_h + src_w) / (2 * src_w);
+    let cols = if aspect_rows(want_cols) <= cap {
+        want_cols
+    } else {
+        // Widest grid whose aspect rows still fit the cap.
+        (cap * 2 * src_w / src_h).clamp(1, want_cols)
+    };
+    let rows = aspect_rows(cols).clamp(1, cap);
     (
-        cols,
-        u16::try_from(by_aspect.clamp(1, cap)).unwrap_or(u16::MAX),
+        u16::try_from(cols).unwrap_or(u16::MAX),
+        u16::try_from(rows).unwrap_or(u16::MAX),
     )
 }
 
@@ -475,8 +491,13 @@ pub(crate) const PIXELS_ENCODER_VERSION: &str = "asciifetch-kitty-png-4";
 /// Mosaic encoder tag, recorded in the fingerprint and the manifest
 /// `converter` string. Bump it whenever the mosaic encoding changes so old
 /// cached frames are never reused (`mosaic-2`: solid fg tiles at the
-/// default size, replacing v1's half-blocks at level-scaled widths).
-const MOSAIC_ENCODER_VERSION: &str = "mosaic-2";
+/// default size, replacing v1's half-blocks at level-scaled widths;
+/// `mosaic-3`: level 8 posterizes to a fixed RGB332 cube instead of an
+/// adaptive palette, and the grid fits the row cap by shrinking columns
+/// rather than padding black bars).
+/// `mosaic-4`: raster restored to two pixels per tile row (chafa maps
+/// 2px per cell row even for `solid`; a 1px raster half-filled frames).
+const MOSAIC_ENCODER_VERSION: &str = "mosaic-4";
 
 /// One kitty-graphics transmission blob for a padded PNG frame.
 ///
@@ -924,9 +945,9 @@ mod tests {
             .unwrap();
         assert_eq!(
             vf,
-            "fps=30,scale=80:24:force_original_aspect_ratio=decrease,format=rgb24,\
-pad=80:24:(ow-iw)/2:0:color=black,split[a][b];\
-[a]palettegen=max_colors=256:stats_mode=single[p];[b][p]paletteuse=dither=none"
+            "fps=30,scale=48:48:force_original_aspect_ratio=decrease,format=rgb24,\
+pad=48:48:(ow-iw)/2:0:color=black,\
+lutrgb=r='trunc(val/32)*32+16':g='trunc(val/32)*32+16':b='trunc(val/64)*64+32'"
         );
 
         o.renderer = Renderer::Mosaic { level: 16 };
@@ -942,7 +963,7 @@ pad=80:24:(ow-iw)/2:0:color=black,split[a][b];\
             .map(|w| w[1].clone())
             .unwrap();
         assert!(vf.contains("rgb565le"), "{vf}");
-        assert!(!vf.contains("palettegen"), "{vf}");
+        assert!(!vf.contains("lutrgb"), "{vf}");
 
         o.renderer = Renderer::Mosaic { level: 32 };
         let a = ffmpeg_args(
@@ -956,10 +977,7 @@ pad=80:24:(ow-iw)/2:0:color=black,split[a][b];\
             .find(|w| w[0] == "-vf")
             .map(|w| w[1].clone())
             .unwrap();
-        assert!(
-            !vf.contains("palettegen") && !vf.contains("rgb565le"),
-            "{vf}"
-        );
+        assert!(!vf.contains("lutrgb") && !vf.contains("rgb565le"), "{vf}");
         assert!(vf.starts_with("fps=30,"), "{vf}");
 
         let a = ffmpeg_args(
@@ -1678,12 +1696,12 @@ pad=80:24:(ow-iw)/2:0:color=black,split[a][b];\
         assert!(a.contains(&"--fg-only".to_string()), "{a:?}");
         assert!(a.contains(&"--stretch".to_string()), "{a:?}");
         assert!(
-            a.windows(2).any(|w| w[0] == "--size" && w[1] == "80x24"),
+            a.windows(2).any(|w| w[0] == "--size" && w[1] == "48x24"),
             "{a:?}"
         );
         assert!(
             a.windows(2)
-                .any(|w| w[0] == "--view-size" && w[1] == "80x24"),
+                .any(|w| w[0] == "--view-size" && w[1] == "48x24"),
             "{a:?}"
         );
     }
@@ -1977,7 +1995,11 @@ pad=80:24:(ow-iw)/2:0:color=black,split[a][b];\
         let mut o = opts(80);
         o.renderer = Renderer::Mosaic { level: 64 };
         o.height_cap = Some(8);
-        assert_eq!(mosaic_size(&o).1, 8, "row cap wins over aspect");
+        assert_eq!(
+            mosaic_size(&o),
+            (37, 8),
+            "row cap shrinks the columns to fit at the source aspect"
+        );
 
         let mut o = opts(80);
         o.src_w = 1080;
@@ -1985,8 +2007,8 @@ pad=80:24:(ow-iw)/2:0:color=black,split[a][b];\
         o.renderer = Renderer::Mosaic { level: 64 };
         assert_eq!(
             mosaic_size(&o),
-            (80, 24),
-            "portrait sources stay within the terminal rows"
+            (20, 24),
+            "portrait sources fit the terminal rows at their aspect"
         );
     }
 
@@ -1996,7 +2018,7 @@ pad=80:24:(ow-iw)/2:0:color=black,split[a][b];\
         o.renderer = Renderer::Mosaic { level: 8 };
         let eight = o.fingerprint();
         assert!(
-            eight.contains("renderer=mosaic;level=8;enc=mosaic-2;size=80x17"),
+            eight.contains("renderer=mosaic;level=8;enc=mosaic-4;size=80x17"),
             "{eight}"
         );
         o.renderer = Renderer::Mosaic { level: 16 };

@@ -98,7 +98,8 @@ impl Backend {
                         anyhow::bail!("fastfetch exited with {status}");
                     }
                     if manifest.fps > 0.0 {
-                        reprint_final_frame(dir, manifest, opts, fastfetch_anim)?;
+                        let cols = usize::from(term.size().0);
+                        reprint_final_frame(dir, manifest, opts, fastfetch_anim, cols)?;
                     }
                 }
                 Ok(())
@@ -119,7 +120,7 @@ impl Backend {
                         return Ok(());
                     }
                     let art = read_frame(dir, index)?;
-                    let lines = compat::compose(&art, &info, 2);
+                    let lines = compose_inline(&art, &info, usize::from(term.size().0));
                     term.compose_ready()?;
                     write_lines(&lines)?;
                     return Ok(());
@@ -189,7 +190,7 @@ fn run_compat_animated(
             paint_pixels(&blob, &info, term)?;
         } else {
             let art = read_frame(dir, index)?;
-            let lines = compat::compose(&art, &info, 2);
+            let lines = compose_inline(&art, &info, usize::from(term.size().0));
             term.compose_ready()?;
             write_lines(&lines)?;
         }
@@ -290,10 +291,15 @@ pub fn play_inline(
 ///
 /// Clipping keeps every logical line on one terminal row: a wrapped line would
 /// make the block taller than `lines.len()` and break the cursor-up repaint.
+/// The clip stops one column short of the edge for the same reason: a line
+/// exactly as wide as the terminal leaves the cursor in autowrap-pending
+/// state, and the CRLF written after it wraps onto an extra blank row in
+/// terminals such as Ghostty.
 fn compose_inline(art: &[String], info: &[String], cols: usize) -> Vec<String> {
+    let limit = cols.saturating_sub(1).max(1);
     let mut lines = compat::compose(art, info, 2);
     for line in &mut lines {
-        *line = crate::ansi::clip_visible(line, cols);
+        *line = crate::ansi::clip_visible(line, limit);
     }
     lines
 }
@@ -532,8 +538,15 @@ fn reprint_final_frame(
     manifest: &Manifest,
     opts: &RunOpts,
     fastfetch_anim: &Path,
+    cols: usize,
 ) -> anyhow::Result<()> {
-    let lines = build_final_lines(dir, manifest, opts, fastfetch_anim)?;
+    let mut lines = build_final_lines(dir, manifest, opts, fastfetch_anim)?;
+    // Same wrap guard as `compose_inline`: a line reaching the edge wraps
+    // onto a blank row when `write_lines` follows it with CRLF.
+    let limit = cols.saturating_sub(1).max(1);
+    for line in &mut lines {
+        *line = crate::ansi::clip_visible(line, limit);
+    }
     write_lines(&lines)
 }
 
@@ -804,9 +817,18 @@ mod tests {
         let info = vec!["B".repeat(40)];
         let lines = compose_inline(&art, &info, 12);
         assert_eq!(lines.len(), 1);
-        assert!(crate::ansi::visible_width(&lines[0]) <= 12);
+        // One column short of the edge: a line exactly as wide as the
+        // terminal sits in autowrap-pending state, and the CRLF that
+        // follows it wraps it onto an extra blank row (Ghostty), which
+        // would break the cursor-up repaint accounting.
+        assert!(crate::ansi::visible_width(&lines[0]) <= 11);
         // The art survives; the info is what gets clipped.
         assert!(lines[0].starts_with("AAAA"));
+
+        // Art exactly filling the width gets the same one-column margin.
+        let art = vec!["A".repeat(12)];
+        let lines = compose_inline(&art, &[], 12);
+        assert!(crate::ansi::visible_width(&lines[0]) <= 11);
     }
 
     fn manifest(fps: f32, frame_count: u32) -> Manifest {

@@ -334,14 +334,17 @@ asciifetch clip.mp4 --mosaic 16       # pinned, 65k colours
 asciifetch clip.mp4 --mosaic 64 --full
 ```
 
-Every level draws at the default size — the resolved width, bounded by
-`-W/--width` and `-H/--height`, with rows following the source aspect at a
-2:1 cell aspect. The level picks the colour budget only:
+Every level draws at the same size — the full terminal width (or
+`-W/--width`), flush left, with rows following the source aspect at a 2:1
+cell aspect. When the aspect rows would exceed the terminal height (or
+`-H/--height`), the picture narrows to fit at its own aspect instead of
+padding black bars inside the frame. The level picks the colour budget
+only:
 
 | level | colours |
 |-------|---------|
-| 8     | 256, palette sampled from the frame |
-| 16    | 65,536 (RGB565) |
+| 8     | 8-bit (256 colours, fixed RGB332 cube — visibly posterized) |
+| 16    | 16-bit (65,536, RGB565) |
 | 32    | true colour |
 | 64    | true colour |
 

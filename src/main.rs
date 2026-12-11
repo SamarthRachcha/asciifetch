@@ -180,9 +180,21 @@ fn run_playback(
     );
     let passthrough = args.fastfetch_passthrough();
 
-    let cols = args
-        .width
-        .unwrap_or_else(|| term::auto_width(term.size().0));
+    let cols = args.width.unwrap_or_else(|| {
+        // Mosaic tiles are the picture itself, with no glyph detail to
+        // reserve width from, so they span the full terminal width —
+        // flush left, with no centred or info-reserved margins. Strip
+        // mode keeps the auto width so the info column still fits
+        // beside the art. One column stays reserved: a frame line
+        // exactly as wide as the terminal sits in autowrap-pending
+        // state, and painters that separate lines with LF would wrap
+        // it onto an extra blank row in terminals like Ghostty.
+        if matches!(renderer, render::Renderer::Mosaic { .. }) && !args.strip {
+            term.size().0.saturating_sub(1).max(1)
+        } else {
+            term::auto_width(term.size().0)
+        }
+    });
 
     let (cell_px_w, cell_px_h) = tty::cell_px(1);
     let render_opts = frames::render_options(

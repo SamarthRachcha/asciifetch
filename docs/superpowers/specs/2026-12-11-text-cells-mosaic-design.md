@@ -257,3 +257,12 @@ Two changes supersede parts of the design above:
   background half of every `▄` cell at half brightness, striping the
   picture into horizontal bands. Foreground-only tiles are immune. The
   encoder tag is `mosaic-2`.
+
+Second amendment (same day): level 8 posterizes to a fixed RGB332 cube
+(`lutrgb`) instead of an adaptive 256-colour palette, which was nearly
+lossless on these small rasters and made every level look alike; 16
+stays RGB565, 32/64 true colour. The grid also spans the full terminal
+width (except `--strip`, where the info column needs its room) and, when
+the row cap binds, shrinks its columns to fit at the source aspect
+rather than padding black bars inside the frame. Encoder tag
+`mosaic-3`.
