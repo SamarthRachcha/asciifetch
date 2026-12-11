@@ -294,6 +294,35 @@ pub fn ffmpeg_args(
         input.to_string_lossy().into_owned(),
         "-vf".into(),
     ];
+    if let Renderer::Mosaic { level } = &opts.renderer {
+        let (cols, rows) = mosaic_size(opts);
+        let px_w = u32::from(cols);
+        let px_h = u32::from(rows) * 2;
+        // One pixel per tile column, two per tile row: chafa's `vhalf` glyph
+        // paints the upper sample as foreground and the lower as background.
+        let base = format!(
+            "scale={px_w}:{px_h}:force_original_aspect_ratio=decrease,format=rgb24,\
+pad={px_w}:{px_h}:(ow-iw)/2:0:color=black"
+        );
+        let filter = match *level {
+            8 => format!(
+                "{base},split[a][b];\
+[a]palettegen=max_colors=256:stats_mode=single[p];[b][p]paletteuse=dither=none"
+            ),
+            16 => format!("{base},format=rgb565le,format=rgb24"),
+            _ => base,
+        };
+        match media.kind {
+            MediaKind::Animated => args.push(format!("fps={},{filter}", fps_label(opts.fps))),
+            MediaKind::Still => {
+                args.push(filter);
+                args.extend(["-vframes".into(), "1".into()]);
+            }
+        }
+        args.extend(["-start_number".into(), "1".into()]);
+        args.push(out_pattern.to_string_lossy().into_owned());
+        return args;
+    }
     if opts.renderer == Renderer::Pixels {
         let (cols, rows) = pixels_size(opts);
         let px_w = u32::from(cols) * u32::from(opts.cell_px_w.max(1));
@@ -874,6 +903,73 @@ mod tests {
         // while keeping intermediates ~100x smaller and conversion ~30x faster than full res.
         assert!(s.contains("-vf fps=30,scale=160:-1"));
         assert!(a.iter().any(|x| x == "-i"));
+    }
+
+    #[test]
+    fn mosaic_ffmpeg_args_target_the_tile_raster() {
+        let mut o = opts(80);
+        o.src_w = 640;
+        o.src_h = 640;
+        o.renderer = Renderer::Mosaic { level: 8 };
+        let a = ffmpeg_args(
+            Path::new("/v.mp4"),
+            Path::new("/o/%06d.png"),
+            &animated_info(30.0),
+            &o,
+        );
+        let vf = a
+            .windows(2)
+            .find(|w| w[0] == "-vf")
+            .map(|w| w[1].clone())
+            .unwrap();
+        assert_eq!(
+            vf,
+            "fps=30,scale=20:20:force_original_aspect_ratio=decrease,format=rgb24,\
+pad=20:20:(ow-iw)/2:0:color=black,split[a][b];\
+[a]palettegen=max_colors=256:stats_mode=single[p];[b][p]paletteuse=dither=none"
+        );
+
+        o.renderer = Renderer::Mosaic { level: 16 };
+        let a = ffmpeg_args(
+            Path::new("/v.mp4"),
+            Path::new("/o/%06d.png"),
+            &animated_info(30.0),
+            &o,
+        );
+        let vf = a
+            .windows(2)
+            .find(|w| w[0] == "-vf")
+            .map(|w| w[1].clone())
+            .unwrap();
+        assert!(vf.contains("rgb565le"), "{vf}");
+        assert!(!vf.contains("palettegen"), "{vf}");
+
+        o.renderer = Renderer::Mosaic { level: 32 };
+        let a = ffmpeg_args(
+            Path::new("/v.mp4"),
+            Path::new("/o/%06d.png"),
+            &animated_info(30.0),
+            &o,
+        );
+        let vf = a
+            .windows(2)
+            .find(|w| w[0] == "-vf")
+            .map(|w| w[1].clone())
+            .unwrap();
+        assert!(
+            !vf.contains("palettegen") && !vf.contains("rgb565le"),
+            "{vf}"
+        );
+        assert!(vf.starts_with("fps=30,"), "{vf}");
+
+        let a = ffmpeg_args(
+            Path::new("/s.png"),
+            Path::new("/o/%06d.png"),
+            &still_info(),
+            &o,
+        );
+        assert!(a.iter().any(|x| x == "-vframes"), "{a:?}");
+        assert!(!a.join(" ").contains("fps="), "{a:?}");
     }
 
     #[test]
