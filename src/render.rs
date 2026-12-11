@@ -568,16 +568,20 @@ pub fn chafa_args(frame: &Path, opts: &RenderOptions) -> Vec<String> {
     if stretch {
         args.push("--stretch".into());
     }
-    if let Renderer::Chafa {
-        symbols: Some(symbols),
-        ..
-    } = &opts.renderer
-    {
-        args.extend(["--symbols".into(), symbols.clone()]);
+    match &opts.renderer {
+        Renderer::Mosaic { .. } => args.extend(["--symbols".into(), "vhalf".into()]),
+        Renderer::Chafa {
+            symbols: Some(symbols),
+            ..
+        } => args.extend(["--symbols".into(), symbols.clone()]),
+        _ => {}
     }
     match &opts.renderer {
+        // Half-blocks paint the upper sample as foreground and the lower as
+        // background, which needs backgrounds enabled.
+        Renderer::Mosaic { .. } => args.extend(["-c".into(), "full".into()]),
         Renderer::Chafa { color: true, .. } => {
-            args.extend(["-c".into(), "full".into(), "--fg-only".into()]);
+            args.extend(["-c".into(), "full".into(), "--fg-only".into()])
         }
         _ => args.extend(["-c".into(), "none".into()]),
     }
@@ -1557,6 +1561,35 @@ mod tests {
         assert!(a.windows(2).any(|w| w[0] == "-c" && w[1] == "full"));
         assert!(a.contains(&"--fg-only".to_string()));
         assert!(!a.contains(&"--symbols".to_string()));
+    }
+
+    #[test]
+    fn mosaic_chafa_args_are_half_blocks_in_full_colour() {
+        let mut o = opts(80);
+        o.src_w = 640;
+        o.src_h = 640;
+        o.renderer = Renderer::Mosaic { level: 8 };
+        let a = chafa_args(Path::new("/f.png"), &o);
+
+        assert!(
+            a.windows(2).any(|w| w[0] == "--symbols" && w[1] == "vhalf"),
+            "{a:?}"
+        );
+        assert!(
+            a.windows(2).any(|w| w[0] == "-c" && w[1] == "full"),
+            "{a:?}"
+        );
+        assert!(!a.contains(&"--fg-only".to_string()), "{a:?}");
+        assert!(a.contains(&"--stretch".to_string()), "{a:?}");
+        assert!(
+            a.windows(2).any(|w| w[0] == "--size" && w[1] == "20x10"),
+            "{a:?}"
+        );
+        assert!(
+            a.windows(2)
+                .any(|w| w[0] == "--view-size" && w[1] == "20x10"),
+            "{a:?}"
+        );
     }
 
     #[test]
