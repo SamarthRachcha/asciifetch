@@ -92,7 +92,7 @@ pub struct Args {
     #[arg(long, conflicts_with_all = ["map", "chars", "symbols", "braille"])]
     pub pixels: bool,
 
-    /// Mosaic mode: chunky half-block tiles at an 8/16/32/64 fidelity level
+    /// Mosaic mode: solid colour tiles with an 8/16/32/64 colour budget
     #[arg(
         long,
         value_name = "LEVEL",

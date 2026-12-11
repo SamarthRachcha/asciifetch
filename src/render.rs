@@ -53,7 +53,7 @@ pub enum Renderer {
     },
     /// Real-pixel frames via chafa's kitty-graphics format (`--pixels`).
     Pixels,
-    /// Chunky half-block tiles at a fidelity level (`--mosaic`).
+    /// Solid colour tiles at a fidelity level (`--mosaic`).
     Mosaic {
         level: u8,
     },
@@ -97,6 +97,10 @@ pub fn resolve_renderer(
     mosaic: Option<u8>,
 ) -> Result<Renderer, String> {
     if let Some(level) = mosaic {
+        debug_assert!(
+            matches!(level, 8 | 16 | 32 | 64),
+            "mosaic level must be one of 8, 16, 32, 64 (enforced by the CLI parser)"
+        );
         if pixels {
             return Err("--mosaic cannot be combined with --pixels".to_string());
         }
@@ -224,7 +228,9 @@ impl RenderOptions {
             }
             Renderer::Mosaic { level } => {
                 let (cols, rows) = mosaic_size(self);
-                format!("renderer=mosaic;level={level};enc=mosaic-1;size={cols}x{rows}")
+                format!(
+                    "renderer=mosaic;level={level};enc={MOSAIC_ENCODER_VERSION};size={cols}x{rows}"
+                )
             }
             Renderer::Chafa { symbols, color } => {
                 let (width, height, _) = chafa_size(self);
@@ -297,9 +303,9 @@ pub fn ffmpeg_args(
     if let Renderer::Mosaic { level } = &opts.renderer {
         let (cols, rows) = mosaic_size(opts);
         let px_w = u32::from(cols);
-        let px_h = u32::from(rows) * 2;
-        // One pixel per tile column, two per tile row: chafa's `vhalf` glyph
-        // paints the upper sample as foreground and the lower as background.
+        let px_h = u32::from(rows);
+        // One pixel per tile: chafa's `solid` glyph paints the whole cell in
+        // the foreground colour, so tiles carry no background paint at all.
         let base = format!(
             "scale={px_w}:{px_h}:force_original_aspect_ratio=decrease,format=rgb24,\
 pad={px_w}:{px_h}:(ow-iw)/2:0:color=black"
@@ -414,23 +420,10 @@ fn wide_size(opts: &RenderOptions) -> (u16, u16) {
     (clamp(width), clamp(height))
 }
 
-/// Column count for a level: a fraction of the available width, with a floor
-/// so a narrow terminal still shows a picture, and never more than the width.
-fn mosaic_columns(level: u8, available: u16) -> u16 {
-    let available = available.max(1);
-    let (num, den, min_cols): (u32, u32, u16) = match level {
-        8 => (1, 4, 16),
-        16 => (1, 2, 20),
-        32 => (3, 4, 24),
-        _ => (1, 1, 32),
-    };
-    let scaled = (u32::from(available) * num / den) as u16;
-    scaled.max(min_cols).min(available)
-}
-
-/// Tile grid `(cols, rows)` for the mosaic renderer. One tile is one cell
-/// horizontally and a half cell vertically, so rows follow the source aspect
-/// at a 2:1 cell aspect and are capped by `-H`/height cap/terminal rows.
+/// Tile grid `(cols, rows)` for the mosaic renderer. Every level draws at
+/// the default size — the resolved width — with rows following the source
+/// aspect at a 2:1 cell aspect, capped by `-H`/height cap/terminal rows.
+/// The level picks the colour budget only (see `ffmpeg_args`).
 pub fn mosaic_size(opts: &RenderOptions) -> (u16, u16) {
     let fallback = || {
         (
@@ -441,10 +434,10 @@ pub fn mosaic_size(opts: &RenderOptions) -> (u16, u16) {
                 .max(1),
         )
     };
-    let Renderer::Mosaic { level } = &opts.renderer else {
+    let Renderer::Mosaic { .. } = &opts.renderer else {
         return fallback();
     };
-    let cols = mosaic_columns(*level, opts.cols);
+    let cols = opts.cols.max(1);
     let src_w = u64::from(opts.src_w.max(1));
     let src_h = u64::from(opts.src_h.max(1));
     let by_aspect = (u64::from(cols) * src_h + src_w) / (2 * src_w);
@@ -478,6 +471,12 @@ pub fn pixels_size(opts: &RenderOptions) -> (u16, u16) {
 /// Version tag reported for the built-in pixels encoder in cache keys
 /// and manifests. Bump when the emitted blob shape changes.
 pub(crate) const PIXELS_ENCODER_VERSION: &str = "asciifetch-kitty-png-4";
+
+/// Mosaic encoder tag, recorded in the fingerprint and the manifest
+/// `converter` string. Bump it whenever the mosaic encoding changes so old
+/// cached frames are never reused (`mosaic-2`: solid fg tiles at the
+/// default size, replacing v1's half-blocks at level-scaled widths).
+const MOSAIC_ENCODER_VERSION: &str = "mosaic-2";
 
 /// One kitty-graphics transmission blob for a padded PNG frame.
 ///
@@ -598,7 +597,7 @@ pub fn chafa_args(frame: &Path, opts: &RenderOptions) -> Vec<String> {
         args.push("--stretch".into());
     }
     match &opts.renderer {
-        Renderer::Mosaic { .. } => args.extend(["--symbols".into(), "vhalf".into()]),
+        Renderer::Mosaic { .. } => args.extend(["--symbols".into(), "solid".into()]),
         Renderer::Chafa {
             symbols: Some(symbols),
             ..
@@ -606,10 +605,11 @@ pub fn chafa_args(frame: &Path, opts: &RenderOptions) -> Vec<String> {
         _ => {}
     }
     match &opts.renderer {
-        // Half-blocks paint the upper sample as foreground and the lower as
-        // background, which needs backgrounds enabled.
-        Renderer::Mosaic { .. } => args.extend(["-c".into(), "full".into()]),
-        Renderer::Chafa { color: true, .. } => {
+        // Mosaic tiles are solid foreground blocks with no background paint:
+        // terminals that blend cell backgrounds (e.g. Ghostty's
+        // `background-opacity-cells`) would otherwise darken the background
+        // half of every two-tone cell into stripes.
+        Renderer::Mosaic { .. } | Renderer::Chafa { color: true, .. } => {
             args.extend(["-c".into(), "full".into(), "--fg-only".into()])
         }
         _ => args.extend(["-c".into(), "none".into()]),
@@ -806,7 +806,7 @@ fn renderer_version(renderer: &Renderer) -> Result<String> {
         Renderer::Mosaic { .. } => {
             let version =
                 tool_version("chafa", &["--version"]).with_context(|| CHAFA_HINT.to_string())?;
-            Ok(format!("{version};mosaic-1"))
+            Ok(format!("{version};{MOSAIC_ENCODER_VERSION}"))
         }
         _ => tool_version(renderer.program(), renderer.version_args())
             .with_context(|| renderer_hint(renderer)),
@@ -924,8 +924,8 @@ mod tests {
             .unwrap();
         assert_eq!(
             vf,
-            "fps=30,scale=20:20:force_original_aspect_ratio=decrease,format=rgb24,\
-pad=20:20:(ow-iw)/2:0:color=black,split[a][b];\
+            "fps=30,scale=80:24:force_original_aspect_ratio=decrease,format=rgb24,\
+pad=80:24:(ow-iw)/2:0:color=black,split[a][b];\
 [a]palettegen=max_colors=256:stats_mode=single[p];[b][p]paletteuse=dither=none"
         );
 
@@ -1660,7 +1660,7 @@ pad=20:20:(ow-iw)/2:0:color=black,split[a][b];\
     }
 
     #[test]
-    fn mosaic_chafa_args_are_half_blocks_in_full_colour() {
+    fn mosaic_chafa_args_are_solid_tiles_in_full_colour() {
         let mut o = opts(80);
         o.src_w = 640;
         o.src_h = 640;
@@ -1668,22 +1668,22 @@ pad=20:20:(ow-iw)/2:0:color=black,split[a][b];\
         let a = chafa_args(Path::new("/f.png"), &o);
 
         assert!(
-            a.windows(2).any(|w| w[0] == "--symbols" && w[1] == "vhalf"),
+            a.windows(2).any(|w| w[0] == "--symbols" && w[1] == "solid"),
             "{a:?}"
         );
         assert!(
             a.windows(2).any(|w| w[0] == "-c" && w[1] == "full"),
             "{a:?}"
         );
-        assert!(!a.contains(&"--fg-only".to_string()), "{a:?}");
+        assert!(a.contains(&"--fg-only".to_string()), "{a:?}");
         assert!(a.contains(&"--stretch".to_string()), "{a:?}");
         assert!(
-            a.windows(2).any(|w| w[0] == "--size" && w[1] == "20x10"),
+            a.windows(2).any(|w| w[0] == "--size" && w[1] == "80x24"),
             "{a:?}"
         );
         assert!(
             a.windows(2)
-                .any(|w| w[0] == "--view-size" && w[1] == "20x10"),
+                .any(|w| w[0] == "--view-size" && w[1] == "80x24"),
             "{a:?}"
         );
     }
@@ -1956,11 +1956,13 @@ pad=20:20:(ow-iw)/2:0:color=black,split[a][b];\
     }
 
     #[test]
-    fn mosaic_size_follows_the_ladder() {
+    fn mosaic_size_is_level_independent() {
+        // The level picks the colour budget only; every level draws at the
+        // default (resolved) size.
         let mut o = opts(80);
-        for (level, cols, rows) in [(8u8, 20u16, 4u16), (16, 40, 8), (32, 60, 13), (64, 80, 17)] {
+        for level in [8u8, 16, 32, 64] {
             o.renderer = Renderer::Mosaic { level };
-            assert_eq!(mosaic_size(&o), (cols, rows), "level {level}");
+            assert_eq!(mosaic_size(&o), (80, 17), "level {level}");
         }
     }
 
@@ -1970,7 +1972,7 @@ pad=20:20:(ow-iw)/2:0:color=black,split[a][b];\
         o.renderer = Renderer::Mosaic { level: 64 };
         assert_eq!(mosaic_size(&o).0, 30, "never wider than the terminal");
         o.renderer = Renderer::Mosaic { level: 8 };
-        assert_eq!(mosaic_size(&o).0, 16, "8-bit keeps its minimum columns");
+        assert_eq!(mosaic_size(&o).0, 30, "low levels keep the full width too");
 
         let mut o = opts(80);
         o.renderer = Renderer::Mosaic { level: 64 };
@@ -1994,7 +1996,7 @@ pad=20:20:(ow-iw)/2:0:color=black,split[a][b];\
         o.renderer = Renderer::Mosaic { level: 8 };
         let eight = o.fingerprint();
         assert!(
-            eight.contains("renderer=mosaic;level=8;enc=mosaic-1;size=20x4"),
+            eight.contains("renderer=mosaic;level=8;enc=mosaic-2;size=80x17"),
             "{eight}"
         );
         o.renderer = Renderer::Mosaic { level: 16 };

@@ -65,7 +65,7 @@ asciifetch --stop
       --renderer <auto|converter|chafa>  frame renderer (default: auto)
       --symbols EXPR      chafa symbol expression; implies chafa (e.g. block, braille, wide, ascii)
       --pixels            show the media itself as real pixels (kitty graphics; stills, pinned, and --full)
-      --mosaic <LEVEL>    chunky half-block mosaic: 8, 16, 32, or 64
+      --mosaic <LEVEL>    solid-tile mosaic: 8, 16, 32, or 64
       --info-interval MS  system-info refresh period (default 1000)
       --fastfetch-args S  extra fastfetch arguments, appended last
       --backend <auto|native|compat>
@@ -323,31 +323,32 @@ Scope notes:
 
 ## Mosaic mode (optional)
 
-`--mosaic 8|16|32|64` redraws the media as chunky half-block tiles — one
-cell per block column, two colour samples per cell (the upper half is the
-cell's foreground, the lower half its background). Unlike `--pixels`,
-frames are ordinary text, so it works in every mode: stills, pinned,
-`--strip`, and `--full`.
+`--mosaic 8|16|32|64` redraws the media as solid colour tiles — one
+`█` block glyph per cell, painted in the foreground colour. Unlike
+`--pixels`, frames are ordinary text, so it works in every mode: stills,
+pinned, `--strip`, and `--full`.
 
 ```bash
-asciifetch photo.png --mosaic 8       # coarse tiles, 256 colours
+asciifetch photo.png --mosaic 8       # 256 colours
 asciifetch clip.mp4 --mosaic 16       # pinned, 65k colours
 asciifetch clip.mp4 --mosaic 64 --full
 ```
 
-The level sets both density and colour budget:
+Every level draws at the default size — the resolved width, bounded by
+`-W/--width` and `-H/--height`, with rows following the source aspect at a
+2:1 cell aspect. The level picks the colour budget only:
 
-| level | width             | colours |
-|-------|-------------------|---------|
-| 8     | ¼ of the terminal | 256, palette sampled from the frame |
-| 16    | ½                 | 65,536 (RGB565) |
-| 32    | ¾                 | true colour |
-| 64    | full              | true colour |
+| level | colours |
+|-------|---------|
+| 8     | 256, palette sampled from the frame |
+| 16    | 65,536 (RGB565) |
+| 32    | true colour |
+| 64    | true colour |
 
-`-W/--width` and `-H/--height` still bound the tile grid, and the rows
-follow the source aspect at a 2:1 cell aspect. Going from 32 to 64 changes
-the grid density only — both are true colour, and the difference in the
-colour budget is not perceptible.
+32 and 64 therefore render identically; both are kept for symmetry with
+the colour ladder. Tiles use the foreground colour only (no background
+paint), so terminal settings that blend cell backgrounds — such as
+Ghostty's `background-opacity-cells` — cannot stripe the picture.
 
 Needs chafa (the same optional dependency as `--symbols`). Conflicts with
 `--pixels`, `--symbols`, `--chars`, `-m/--map`, `-b/--braille`, `-g`, and

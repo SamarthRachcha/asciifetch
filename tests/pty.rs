@@ -685,12 +685,12 @@ fn a_wide_ramp_pins_and_stop_releases_it() {
 }
 
 #[test]
-fn mosaic_pins_half_block_tiles_and_releases_the_prompt() {
+fn mosaic_pins_solid_tiles_and_releases_the_prompt() {
     let h = Harness::new();
     let run = h.start_pin(&["--fps", "2", "--mosaic", "8"]);
     assert!(
-        contains_any(&run.bytes, "▄"),
-        "no half-block tiles in the pinned fetch:\n{}",
+        contains_any(&run.bytes, "█"),
+        "no solid tiles in the pinned fetch:\n{}",
         String::from_utf8_lossy(&run.bytes)
     );
     let stop = h.stop();

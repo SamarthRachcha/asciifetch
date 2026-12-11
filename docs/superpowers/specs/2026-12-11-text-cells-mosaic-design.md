@@ -242,3 +242,18 @@ Visual:
 - Whether the 8-bit palette step uses `stats_mode=single` per frame (cost) or
   a palette from the first frame (speed); single is the default for fidelity.
 - Padding colour black vs terminal-background bleed at the edges.
+
+## Amendment (2026-12-11, after shipping)
+
+Two changes supersede parts of the design above:
+
+- **Size no longer varies by level.** The level sets the colour budget
+  only; every level draws at the default resolved size. 32 and 64 are
+  therefore identical.
+- **Tiles are solid `█` foreground blocks** (`--symbols solid`,
+  `--fg-only`), one pixel per cell, replacing `vhalf` half-blocks at two
+  pixels per cell. Reason: terminals that blend cell backgrounds (e.g.
+  Ghostty `background-opacity-cells = true` at 50%) rendered the
+  background half of every `▄` cell at half brightness, striping the
+  picture into horizontal bands. Foreground-only tiles are immune. The
+  encoder tag is `mosaic-2`.
