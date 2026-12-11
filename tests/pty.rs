@@ -685,6 +685,47 @@ fn a_wide_ramp_pins_and_stop_releases_it() {
 }
 
 #[test]
+fn mosaic_pins_half_block_tiles_and_releases_the_prompt() {
+    let h = Harness::new();
+    let run = h.start_pin(&["--fps", "2", "--mosaic", "8"]);
+    assert!(
+        contains_any(&run.bytes, "▄"),
+        "no half-block tiles in the pinned fetch:\n{}",
+        String::from_utf8_lossy(&run.bytes)
+    );
+    let stop = h.stop();
+    assert!(
+        contains(&stop, b"\x1b[r"),
+        "region not reset:\n{}",
+        String::from_utf8_lossy(&stop)
+    );
+    assert!(!h.registry().exists());
+
+    let (after, status) = h.run_line("echo AFTER_PROMPT", Duration::from_millis(200));
+    assert_eq!(status.code(), Some(0));
+    assert!(contains(&after, b"AFTER_PROMPT"));
+}
+
+#[test]
+fn a_mosaic_request_without_chafa_exits_one_with_a_hint() {
+    let h = Harness::new();
+    let fixture = h.fixture().to_string_lossy();
+    let line = format!(
+        "PATH=/nonexistent {} {} --mosaic 8",
+        quote(BIN),
+        quote(&fixture)
+    );
+    let (bytes, status) = h.run_line(&line, Duration::from_millis(300));
+    assert_eq!(
+        status.code(),
+        Some(1),
+        "missing chafa should be an environment error:\n{}",
+        String::from_utf8_lossy(&bytes)
+    );
+    assert!(contains(&bytes, b"chafa"));
+}
+
+#[test]
 fn a_chafa_request_without_chafa_exits_one_with_a_hint() {
     let h = Harness::new();
     let fixture = h.fixture().to_string_lossy();
